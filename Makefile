@@ -750,6 +750,26 @@ define define_module =
   # compiled artifacts, which the find below also covers as a belt-and-braces.
   $(build)/$($1_dir)/.build_env_applied: $(build_env_stamp) $(compiler_env_stamp) $(build)/$($1_base_dir)/.canary
 	@mkdir -p $$(dir $$@)
+	@if [ "$1" = "coreboot" ] || [ "${1#coreboot-}" != "$1" ]; then \
+		_shared_stamp="$(build)/$($1_base_dir)/.toolchain_env_applied"; \
+		if [ -e "$(build)/$($1_base_dir)/.heads-toolchain" ] || [ -d "$(build)/$($1_base_dir)/util/crossgcc/xgcc" ]; then \
+			if [ ! -r "$$_shared_stamp" ] || [ "$$(cat "$$_shared_stamp" 2>/dev/null)" != "$(build_env_sig)|$(compiler_env_sig)" ]; then \
+				echo "$(DATE) CLEAN $1 shared toolchain (build env changed)"; \
+				rm -f "$(build)/$($1_base_dir)/.heads-toolchain" || exit 1; \
+				rm -rf "$(build)/$($1_base_dir)/util/crossgcc/xgcc" || exit 1; \
+				for _u in cbmem ifdtool; do \
+					_d="$(build)/$($1_base_dir)/util/$$_u"; \
+					[ -d "$$_d" ] || continue; \
+					find "$$_d" -type f \( -name '*.o' -o -name '*.d' -o -name '*.a' \) -delete || exit 1; \
+					rm -f "$$_d/$$_u" || exit 1; \
+				done; \
+				if [ "$(build)/$($1_base_dir)" != "$(COREBOOT_TOOLCHAIN_DIR)" ] && [ -n "$(COREBOOT_TOOLCHAIN_DIR)" ]; then \
+					rm -f "$(COREBOOT_TOOLCHAIN_DIR)/.heads-toolchain" || exit 1; \
+					rm -rf "$(COREBOOT_TOOLCHAIN_DIR)/util/crossgcc/xgcc" || exit 1; \
+				fi; \
+			fi; \
+		fi; \
+	fi
 	@if [ ! -r "$$@" ] || [ "$$$$(cat $$@)" != "$(build_env_sig)|$(compiler_env_sig)" ]; then \
 		echo "$(DATE) CLEAN $1 (build env changed)"; \
 		if [ -e "$(build)/$($1_dir)/Makefile" ] || [ -e "$(build)/$($1_dir)/makefile" ]; then \
@@ -774,6 +794,9 @@ define define_module =
 			find "$$$$_d" -type f \( -name '*.o' -o -name '*.d' -o -name '*.a' \) -delete || exit 1; \
 			rm -f "$$$$_d/$$$$_u" || exit 1; \
 		done; \
+	fi
+	@if [ "$1" = "coreboot" ] || [ "${1#coreboot-}" != "$1" ]; then \
+		printf '%s\n' "$(build_env_sig)|$(compiler_env_sig)" > "$(build)/$($1_base_dir)/.toolchain_env_applied"; \
 	fi
 	@printf '%s\n' "$(build_env_sig)|$(compiler_env_sig)" > "$$@"
 
