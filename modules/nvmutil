@@ -1,11 +1,11 @@
 modules-$(CONFIG_NVMUTIL) += nvmutil
 
-nvmutil_version := 26.01rev1
+nvmutil_version := f452255f4e1415dd1aeb0c0f1a3ffcbed56a1b2d
 nvmutil_base_dir := lbmk
 nvmutil_dir := lbmk/util/nvmutil
 nvmutil_tar := $(nvmutil_version).tar.gz
 nvmutil_url := https://codeberg.org/libreboot/lbmk/archive/$(nvmutil_version).tar.gz
-nvmutil_hash := 05ad4171b211258afc4bc2211fac274566e63726016c735b9ca6742302488e3c
+nvmutil_hash := 6b2e3e8a5168257888a4d68b8746c4c89f1ea860a7b1988d18ab70ee79581d09
 
 
 
@@ -18,5 +18,5 @@ nvmutil_target := \
 	CFLAGS="$(CFLAGS) -Os -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -Wall -Wextra -std=c99 -pedantic" \
 	LDFLAGS="-Wl,--gc-sections -Wl,--no-eh-frame-hdr"
 
-nvmutil_output := nvm
+nvmutil_output := nvmutil
 nvmutil_depends := $(musl_dep)
