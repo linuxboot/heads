@@ -3773,7 +3773,7 @@ show_mac(){
 		fi
 
 		# Show just the current MAC, cut the rest
-		if ! DUMP_OUTPUT=$(nvm flashregion_3_gbe.bin dump); then
+		if ! DUMP_OUTPUT=$(nvmutil flashregion_3_gbe.bin dump); then
  			whiptail_error --title 'ERROR' --msgbox "Unable to read MAC address from GbE region" 0 80
  			recovery
 		fi 
@@ -3830,14 +3830,14 @@ change_mac() {
 		esac
 
 		# Set mac to users choice
-		if ! nvm /tmp/flashregion_3_gbe.bin setmac "$MAC_PATTERN"; then
+		if ! nvmutil /tmp/flashregion_3_gbe.bin setmac "$MAC_PATTERN"; then
  			whiptail_error --title "Error" --msgbox "Failed to generate a new Ethernet MAC address" 0 80
  			clean_up_mac
  			recovery 
 		fi
 
 		# Show MAC address to be flashed
-		if ! NEWDUMP_OUTPUT=$(nvm /tmp/flashregion_3_gbe.bin dump); then
+		if ! NEWDUMP_OUTPUT=$(nvmutil /tmp/flashregion_3_gbe.bin dump); then
 			whiptail_error --title "Error" --msgbox "Unable to read back generated MAC address" 0 80
 			clean_up_mac
 			recovery 
