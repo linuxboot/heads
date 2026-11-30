@@ -773,7 +773,7 @@ define define_module =
 	@if [ ! -r "$$@" ] || [ "$$$$(cat $$@)" != "$(build_env_sig)|$(compiler_env_sig)" ]; then \
 		echo "$(DATE) CLEAN $1 (build env changed)"; \
 		if [ -e "$(build)/$($1_dir)/Makefile" ] || [ -e "$(build)/$($1_dir)/makefile" ]; then \
-			$(MAKE) -C "$(build)/$($1_dir)" mostlyclean >/dev/null 2>&1 || true; \
+			$(MAKE) -C "$(build)/$($1_dir)" mostlyclean >/dev/null 2>&1 || $(MAKE) -C "$(build)/$($1_dir)" clean >/dev/null 2>&1 || true; \
 		fi; \
 		find "$(build)/$($1_dir)" \( -name '*.o' -o -name '*.a' -o -name '*.so' -o -name '*.so.*' -o -name '*.lo' -o -name '*.la' \) -type f -delete || exit 1; \
 		rm -f "$(build)/$($1_dir)/.build" "$(dir $($1_config_file_path)).configured" || exit 1; \
