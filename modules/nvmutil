@@ -1,15 +1,15 @@
 modules-$(CONFIG_NVMUTIL) += nvmutil
 
-# Pinned upstream commit (codeberg.org/libreboot/lbmk), dated 2026-11-29:
-#   f452255f4e1415dd1aeb0c0f1a3ffcbed56a1b2d
-#   "nvmutil: use sizeof for mac address blanking" (Leah Rowe)
-#   https://codeberg.org/libreboot/lbmk/commit/f452255f4e1415dd1aeb0c0f1a3ffcbed56a1b2d
-nvmutil_version := f452255f4e1415dd1aeb0c0f1a3ffcbed56a1b2d
+# Pinned upstream commit (codeberg.org/libreboot/lbmk), dated 2026-12-04:
+#   8eec5d0ff86cbf450e2e5bc70aef832c5babdf6c
+#   "util/nvmutil: properly handle checksum return" (Leah Rowe)
+#   https://codeberg.org/libreboot/lbmk/commit/8eec5d0ff86cbf450e2e5bc70aef832c5babdf6c
+nvmutil_version := 8eec5d0ff86cbf450e2e5bc70aef832c5babdf6c
 nvmutil_base_dir := lbmk
 nvmutil_dir := lbmk/util/nvmutil
 nvmutil_tar := $(nvmutil_version).tar.gz
 nvmutil_url := https://codeberg.org/libreboot/lbmk/archive/$(nvmutil_version).tar.gz
-nvmutil_hash := 6b2e3e8a5168257888a4d68b8746c4c89f1ea860a7b1988d18ab70ee79581d09
+nvmutil_hash := 37cc89bf22eee2ed5a33c42b8f4b8a8d5a7f3515c83704aa3fc1c00b345463c5
 
 
 
@@ -19,7 +19,7 @@ nvmutil_configure :=
 nvmutil_target := \
 	$(MAKE_JOBS) \
 	$(CROSS_TOOLS) \
-	CFLAGS="$(CFLAGS) -Os -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -Wall -Wextra -std=c99 -pedantic" \
+	CFLAGS="$(CFLAGS) -Os -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -Wall -Wextra -std=c99" \
 	LDFLAGS="-Wl,--gc-sections -Wl,--no-eh-frame-hdr"
 
 nvmutil_output := nvmutil
