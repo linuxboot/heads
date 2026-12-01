@@ -64,13 +64,30 @@ fi
 # Always create a fresh workspace per run: a retained --extract directory is
 # only a parent, never a set of member trees that an earlier run could mutate.
 if [ -n "$extract_dir" ]; then
+	# A caller-chosen parent can be renamed by another user between mktemp
+	# and the staging writes below. Reject any existing ancestor of the
+	# extraction parent that another user can modify, and refuse symlinks.
+	ancestor=$extract_dir
+	while [ ! -e "$ancestor" ] && [ ! -L "$ancestor" ] && [ "$ancestor" != / ]; do
+		ancestor=$(dirname -- "$ancestor")
+	done
+	while :; do
+		[ ! -L "$ancestor" ] || { echo "unsafe extract parent (symlink): $ancestor" >&2; exit 2; }
+		mode=$(stat -c '%a' "$ancestor")
+		other_writable=$(( 8#$mode & 8#0022 ))
+		sticky=$(( 8#$mode & 8#1000 ))
+		[ "$other_writable" -eq 0 ] || [ "$sticky" -ne 0 ] || { echo "unsafe extract parent (modifiable by others): $ancestor" >&2; exit 2; }
+		[ "$ancestor" = / ] && break
+		[ "$ancestor" = . ] && break
+		ancestor=$(dirname -- "$ancestor")
+	done
 	mkdir -p -- "$extract_dir"
 	tmp=$(mktemp -d -- "$extract_dir/zipcmp.XXXXXX")
 else
 	tmp=$(mktemp -d)
 	trap 'rm -rf "$tmp"' EXIT
 fi
-tmp=$(CDPATH= cd -- "$tmp" && pwd)
+[ -d "$tmp" ] && [ ! -L "$tmp" ] && [ "$(stat -c '%u' "$tmp")" = "$(id -u)" ] || { echo "workspace ownership check failed: $tmp" >&2; exit 2; }
 extract_abs=$tmp
 
 # Each run gets a fresh workspace, so inputs can never be removed by a prior
