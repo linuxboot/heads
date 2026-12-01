@@ -24,6 +24,7 @@ Quick reference: read the relevant doc when working on a topic.
 | `boot-process.md` | Boot flow stages, ISO boot steps, [OK]/[~]/[X] progress markers |
 | `iso_boot.md` | ISO kernel parameters: which framework uses each option |
 | `kexec_handoff.md` | Kernel kexec handoff: screen_info, EBDA, sysfb/simpledrm/vesadrm |
+| [`split-lock-detection.md`](split-lock-detection.md) | Split/bus-lock detection MSR surviving kexec into Xen and crashing Windows HVMs; cmdline workaround and Kconfig background |
 
 ## Security, TPM & Keys
 
