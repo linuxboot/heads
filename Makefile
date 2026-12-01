@@ -124,6 +124,13 @@ build_env_sig := $(shell { cat $(build_env_inputs) 2>/dev/null; \
 } | sha256sum | cut -d' ' -f1)
 build_env_stamp = $(build)/build-env.sha256
 
+# musl-cross-make's shared cross compiler depends only on compiler-affecting
+# inputs, not board config or unrelated modules/*, so switching boards of the
+# same architecture or editing an unrelated module does not invalidate it.
+musl_build_env_inputs := $(wildcard Makefile modules/musl-cross-make docker/DOCKER_REPRO_DIGEST)
+musl_build_env_sig := $(shell { cat $(musl_build_env_inputs) 2>/dev/null; printf '%s\n' '$(HEADS_BUILD_IMAGE)'; } | sha256sum | cut -d' ' -f1)
+musl_build_env_stamp = $(build)/musl-build-env.sha256
+
 # Legacy flash boards have to be handled specifically for some functionality
 # (e.g. they don't generate upgrade packages, lack bash, etc.)  Use this to
 # guard behavior that is specific to legacy flash boards only.  Don't use it for
@@ -450,6 +457,13 @@ $(build_env_stamp): FORCE
 	if [ ! -r "$@" ] || [ "$$(cat "$@")" != "$$sig" ]; then \
 		printf '%s\n' "$$sig" > "$@"; \
 	fi
+# Refresh the musl build-environment stamp only when the signature changes.
+$(musl_build_env_stamp): FORCE
+	@mkdir -p "$(dir $@)"
+	@sig='$(musl_build_env_sig)'; \
+	if [ ! -r "$@" ] || [ "$$(cat "$@")" != "$$sig" ]; then \
+		printf '%s\n' "$$sig" > "$@"; \
+	fi
 
 # Copies config while replacing predefined placeholders with actual values
 # This is used in a command like 'this && $(call install_config ...) && that'
@@ -748,7 +762,7 @@ define define_module =
   # CLEANFILES (e.g. tpm2-tss man/man7/tss2-tcti-swtpm.7) that are not
   # regenerated, breaking cached-tree rebuilds. `mostlyclean` drops only
   # compiled artifacts, which the find below also covers as a belt-and-braces.
-  $(build)/$($1_dir)/.build_env_applied: $(build_env_stamp) $(compiler_env_stamp) $(build)/$($1_base_dir)/.canary
+  $(build)/$($1_dir)/.build_env_applied: $(if $(filter musl-cross-make,$1),$(musl_build_env_stamp),$(build_env_stamp)) $(compiler_env_stamp) $(build)/$($1_base_dir)/.canary
 	@mkdir -p $$(dir $$@)
 	@if [ "$1" = "coreboot" ] || [ "${1#coreboot-}" != "$1" ]; then \
 		_shared_stamp="$(build)/$($1_base_dir)/.toolchain_env_applied"; \
@@ -770,7 +784,7 @@ define define_module =
 			fi; \
 		fi; \
 	fi
-	@if [ ! -r "$$@" ] || [ "$$$$(cat $$@)" != "$(build_env_sig)|$(compiler_env_sig)" ]; then \
+	@if [ ! -r "$$@" ] || [ "$$$$(cat $$@)" != "$(if $(filter musl-cross-make,$1),$(musl_build_env_sig),$(build_env_sig))|$(compiler_env_sig)" ]; then \
 		echo "$(DATE) CLEAN $1 (build env changed)"; \
 		if [ -e "$(build)/$($1_dir)/Makefile" ] || [ -e "$(build)/$($1_dir)/makefile" ]; then \
 			$(MAKE) -C "$(build)/$($1_dir)" mostlyclean >/dev/null 2>&1 || $(MAKE) -C "$(build)/$($1_dir)" clean >/dev/null 2>&1 || true; \
@@ -798,7 +812,7 @@ define define_module =
 	@if [ "$1" = "coreboot" ] || [ "${1#coreboot-}" != "$1" ]; then \
 		printf '%s\n' "$(build_env_sig)|$(compiler_env_sig)" > "$(build)/$($1_base_dir)/.toolchain_env_applied"; \
 	fi
-	@printf '%s\n' "$(build_env_sig)|$(compiler_env_sig)" > "$$@"
+	@printf '%s\n' "$(if $(filter musl-cross-make,$1),$(musl_build_env_sig),$(build_env_sig))|$(compiler_env_sig)" > "$$@"
 
   # Use the module's configure variable to build itself
   # this has to wait for the dependencies to be built since
