@@ -157,7 +157,7 @@ the current `make` invocation.  At Makefile parse time,
 before recipes are considered, except for `compare-zip`-only invocations, which
 preserve the existing manifests.  The header's timestamp field is the current
 commit's committer date (not the build wall clock) when Git metadata is
-available; in a source tarball without Git metadata it falls back to
+available; in a source tarball outside any Git repository it falls back to
 `SOURCE_DATE_EPOCH`, or epoch 0 if unset.  Two builds of the same source snapshot
 can therefore differ in header/ZIP timestamps when that fallback value differs.
 The full header also requires the same recorded Git status (`clean` versus

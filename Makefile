@@ -118,7 +118,7 @@ CONFIG_TARGET_ARCH := x86
 # board's toolchain/config into the initrd, and the same commit then produces
 # different hashes.txt and update ZIP bytes. The stamp is rewritten in place
 # only when its content changes, so Make uses it as a reliable prerequisite.
-build_env_inputs := $(wildcard Makefile modules/* $(CONFIG) docker/DOCKER_REPRO_DIGEST)
+build_env_inputs := $(wildcard Makefile modules/* $(CONFIG) docker/DOCKER_REPRO_DIGEST flake.nix flake.lock)
 build_env_sig := $(shell { cat $(build_env_inputs) 2>/dev/null; \
 	printf '%s\n' '$(HEADS_BUILD_IMAGE)'; \
 } | sha256sum | cut -d' ' -f1)
@@ -127,7 +127,7 @@ build_env_stamp = $(build)/build-env.sha256
 # musl-cross-make's shared cross compiler depends only on compiler-affecting
 # inputs, not board config or unrelated modules/*, so switching boards of the
 # same architecture or editing an unrelated module does not invalidate it.
-musl_build_env_inputs := $(wildcard Makefile modules/musl-cross-make docker/DOCKER_REPRO_DIGEST)
+musl_build_env_inputs := $(wildcard Makefile modules/musl-cross-make docker/DOCKER_REPRO_DIGEST flake.nix flake.lock)
 musl_build_env_sig := $(shell { cat $(musl_build_env_inputs) 2>/dev/null; printf '%s\n' '$(HEADS_BUILD_IMAGE)'; } | sha256sum | cut -d' ' -f1)
 musl_build_env_stamp = $(build)/musl-build-env.sha256
 
@@ -764,9 +764,9 @@ define define_module =
   # compiled artifacts, which the find below also covers as a belt-and-braces.
   $(build)/$($1_dir)/.build_env_applied: $(if $(filter musl-cross-make,$1),$(musl_build_env_stamp),$(build_env_stamp)) $(compiler_env_stamp) $(build)/$($1_base_dir)/.canary
 	@mkdir -p $$(dir $$@)
-	@if [ "$1" = "coreboot" ] || [ "${1#coreboot-}" != "$1" ]; then \
+	@if [ -n "$(filter coreboot coreboot-%,$1)" ] && [ -z "$(filter coreboot-blobs-%,$1)" ]; then \
 		_shared_stamp="$(build)/$($1_base_dir)/.toolchain_env_applied"; \
-		if [ ! -r "$$$$_shared_stamp" ] || [ "$$$$(cat "$$$$_shared_stamp" 2>/dev/null)" != "$(build_env_sig)|$(compiler_env_sig)" ] || [ -e "$(build)/$($1_base_dir)/.heads-toolchain" ] || [ -d "$(build)/$($1_base_dir)/util/crossgcc/xgcc" ]; then \
+		if [ ! -r "$$$$_shared_stamp" ] || [ "$$$$(cat "$$$$_shared_stamp" 2>/dev/null)" != "$(build_env_sig)|$(compiler_env_sig)" ] || [ ! -e "$(build)/$($1_base_dir)/.heads-toolchain" ]; then \
 			echo "$(DATE) CLEAN $1 shared toolchain (build env changed)"; \
 			if [ -e "$(build)/$($1_base_dir)/.heads-toolchain" ] || [ -d "$(build)/$($1_base_dir)/util/crossgcc/xgcc" ]; then \
 				rm -f "$(build)/$($1_base_dir)/.heads-toolchain" || exit 1; \
@@ -809,7 +809,7 @@ define define_module =
 			rm -f "$$$$_d/$$$$_u" || true; \
 		done; \
 	fi
-	@if [ "$1" = "coreboot" ] || [ "${1#coreboot-}" != "$1" ]; then \
+	@if [ -n "$(filter coreboot coreboot-%,$1)" ] && [ -z "$(filter coreboot-blobs-%,$1)" ]; then \
 		printf '%s\n' "$(build_env_sig)|$(compiler_env_sig)" > "$(build)/$($1_base_dir)/.toolchain_env_applied"; \
 	fi
 	@printf '%s\n' "$(if $(filter musl-cross-make,$1),$(musl_build_env_sig),$(build_env_sig))|$(compiler_env_sig)" > "$$@"

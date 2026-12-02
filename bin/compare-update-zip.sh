@@ -67,6 +67,9 @@ if [ -n "$extract_dir" ]; then
 	# A caller-chosen parent can be renamed by another user between mktemp
 	# and the staging writes below. Reject any existing ancestor of the
 	# extraction parent that another user can modify, and refuse symlinks.
+	case "$extract_dir" in
+		-*) extract_dir="./$extract_dir" ;;
+	esac
 	ancestor=$extract_dir
 	while [ ! -e "$ancestor" ] && [ ! -L "$ancestor" ] && [ "$ancestor" != / ]; do
 		ancestor=$(dirname -- "$ancestor")
@@ -126,7 +129,15 @@ find_tool() {
 	case "$zip1" in
 		*/build/*/*|build/*/*) arch=$(echo "$zip1" | sed -n 's#.*build/\([^/]*\)/.*#\1#p') ;;
 	esac
-	root=$(CDPATH= cd -- build 2>/dev/null && pwd -P) || return 1
+	root=""
+	case "$zip1" in
+		*/build/*|build/*)
+			root=$(printf '%s\n' "$zip1" | sed -n -e 's#^\(.*\)/build/.*#\1/build#p' -e 's#^build/.*#build#p' | head -n1)
+			;;
+	esac
+	if [ -z "$root" ] || [ ! -d "$root" ]; then
+		root=$(CDPATH= cd -- build 2>/dev/null && pwd -P) || return 1
+	fi
 	# Enumerate direct coreboot-* children of known arch dirs only. No recursive
 	# wildcard search: an extraction tree retained under build/ must never be
 	# able to supply an executable for --rom-tools.
@@ -204,7 +215,7 @@ inspect() {
 		echo "refusing symlink members in $z" >&2
 		exit 2
 	fi
-	( cd "$out" && find . -type f -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+	( CDPATH= cd -- "$out" && find . -type f -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
 		sha256sum "$f"
 		stat -c '%a %Y %n' "$f"
 	done )
@@ -235,7 +246,7 @@ if [ "$cmp_rc" -eq 0 ]; then
 	rc=0
 elif [ "$cmp_rc" -eq 1 ]; then
 	echo "zip: different"
-	cmp -l "$zip1" "$zip2" | head -20 || true
+	cmp -l "$tmp/input1.zip" "$tmp/input2.zip" | head -20 || true
 	rc=1
 else
 	echo "zip: comparison error (cmp exit $cmp_rc)" >&2
@@ -274,7 +285,7 @@ while IFS= read -r -d '' m; do
 		echo "member comparison error (cmp exit $member_cmp_rc): $m" >&2
 		rc=1
 	fi
-done < <( (cd "$tmp/a" && find . -type f -print0; cd "$tmp/b" && find . -type f -print0) 2>/dev/null | LC_ALL=C sort -zu )
+done < <( (CDPATH= cd -- "$tmp/a" && find . -type f -print0; CDPATH= cd -- "$tmp/b" && find . -type f -print0) 2>/dev/null | LC_ALL=C sort -zu )
 
 # Optionally diff ROM structure with host-built coreboot tools from the local
 # build tree to attribute content differences to flash regions or CBFS entries.

@@ -171,7 +171,7 @@ guard leaves existing manifests unchanged and also skips initrd creation.
 Invocations with another goal, including `make -n compare-zip <other-goal>`,
 still reset the manifests.  The header's first field is the current commit's
 committer timestamp (RFC-3339 seconds, UTC) when Git metadata is available; in a
-source tarball without Git metadata it falls back to `SOURCE_DATE_EPOCH`, or
+source tarball outside any Git repository it falls back to `SOURCE_DATE_EPOCH`, or
 epoch 0 if unset.  Two builds of the same source snapshot can therefore differ in
 header/ZIP timestamps when that fallback value differs.  Measurement recipes
 then append records, including FORCE-driven cpio/artifact recipes even when
