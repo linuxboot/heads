@@ -211,13 +211,22 @@ to a dedicated LUKS key slot and sealed to TPM NVRAM with the policy below.
 | 7 | `pcrread` (current value) | User CBFS files |
 
 PCR 5 is conditional on whether the board loads extra kernel modules
-(USB HID, libata, HOTP token).  The condition in `kexec-seal-key.sh`
-checks `CONFIG_USER_USB_KEYBOARD`, `CONFIG_USB_KEYBOARD_REQUIRED`, the
+(USB HID, USB storage for `/boot`, libata, HOTP token). The condition in
+`kexec-seal-key.sh` checks `CONFIG_USER_USB_KEYBOARD`,
+`CONFIG_USB_KEYBOARD_REQUIRED`, `CONFIG_BOOT_USB_STORAGE`, the
 presence of `/lib/modules/libata.ko`, and `/bin/hotp_verification`.
 If any is true, the actual post-load PCR 5 value is read from hardware
 via `tpmr.sh pcrread`.  If none are true, `calcfuturepcr 5` computes
 the zeroed (never-extended) future value.  This means the seal is valid
 only for the expected module set.
+
+When `CONFIG_BOOT_USB_STORAGE=y`, normal boot discovery loads the USB drivers
+through `insmod.sh`, which measures them into PCR 5. This also requires sealing
+against the actual PCR 5 on boards without a USB keyboard, libata, or HOTP token.
+Loading these drivers does not select the USB live boot path or extend PCR 4
+with `usb` or `recovery`. Normal boot and recovery keep their existing PCR 4
+handling. Changing the firmware, saved configuration, or module loading order
+can require resealing; an existing DUK policy is not automatically updated.
 
 PCR 6 is pre-computed: `calcfuturepcr 6 /tmp/luksDump.txt` replays the
 LUKS header extension to compute the expected post-measurement value. If
