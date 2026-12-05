@@ -35,7 +35,7 @@ else
 fi
 
 create_hotp_counter || DIE "Unable to create HOTP counter in TPM"
-hotp_counter_value=1
+hotp_counter_value=0
 
 # HOTP configuration requires USB token access.
 STATUS "Preparing USB security dongle access for HOTP configuration"
