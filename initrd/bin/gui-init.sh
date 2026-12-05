@@ -1133,9 +1133,7 @@ if [ "$rollback_preflight_failed" != "y" ]; then
 	check_gpg_key
 	# Even if GPG init fails, still try to update TOTP/HOTP so the main menu can
 	# show the correct status.
-	if update_totp && [ "$HOTP" != "Success" ]; then
-    update_hotp
-	fi
+	update_totp && update_hotp
 
 	if [ "$HOTP" = "Success" ] && [ -n "$CONFIG_AUTO_BOOT_TIMEOUT" ]; then
 		prompt_auto_default_boot
