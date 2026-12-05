@@ -702,7 +702,12 @@ show_options_menu() {
 		prompt_update_checksums
 		;;
 	c)
-		config-gui.sh
+		local config_status=0
+		config-gui.sh || config_status=$?
+		# The child may have changed settings even if a later operation failed.
+		# Refresh this GUI's environment before its next discovery or boot check.
+		. /tmp/config || return $?
+		return "$config_status"
 		;;
 	f)
 		flash-gui.sh

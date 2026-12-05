@@ -78,6 +78,14 @@ while true; do
 			'K' " $(get_config_display_action "$CONFIG_USER_USB_KEYBOARD") USB keyboard"
 		)
 
+		# Keep an enabled setting visible even if storage support is missing,
+		# so it can still be disabled after a firmware change.
+		if [ -r /lib/modules/usb-storage.ko ] || [ "$CONFIG_BOOT_USB_STORAGE" = "y" ]; then
+			dynamic_config_options+=(
+				'S' " $(get_config_display_action "$CONFIG_BOOT_USB_STORAGE") USB storage for /boot"
+			)
+		fi
+
 		# Add keyboard keymap selection option only if loadkeys and keymaps exist
 		if [ -x /bin/loadkeys ] && [ -d /usr/lib/kbd/keymaps ]; then
 			dynamic_config_options+=(
@@ -119,6 +127,7 @@ while true; do
 		exit 0
 		;;
 	"b")
+		enable_boot_usb_storage || exit 1
 		CURRENT_OPTION="$(load_config_value CONFIG_BOOT_DEV)"
 		if ! fdisk -l 2>/dev/null | grep "Disk /dev/" | cut -f2 -d " " | cut -f1 -d ":" >/tmp/disklist.txt; then
 			whiptail_error --title 'ERROR: No bootable devices found' \
@@ -520,6 +529,23 @@ while true; do
 
 				whiptail_type $BG_COLOR_MAIN_MENU --title 'Config change successful' \
 					--msgbox "Automatic power-on disabled;\nsave the config change and reboot for it to go into effect." 0 80
+			fi
+		fi
+		;;
+	"S")
+		if [ "$CONFIG_BOOT_USB_STORAGE" != "y" ]; then
+			if (whiptail_warning --title 'Enable USB storage for /boot?' \
+				--yesno "USB storage will be included in normal /boot discovery.\n\nHeads will read attached USB storage before verifying boot files.\nThis does not select the separate USB installer boot path.\n\nUnlock hardware-encrypted drives before boot or device selection.\nChanging this setting may require resealing the TPM secrets\nafter saving the configuration and rebooting.\n\nDo you want to proceed?" 0 80); then
+				set_user_config "CONFIG_BOOT_USB_STORAGE" "y"
+				whiptail_type $BG_COLOR_MAIN_MENU --title 'Config change successful' \
+					--msgbox "USB storage for /boot enabled.\nUse 'Change the /boot device' to select an unlocked USB partition.\n\nSave the current configuration to keep this setting after reboot." 0 80
+			fi
+		else
+			if (whiptail --title 'Disable USB storage for /boot?' \
+				--yesno "Normal /boot discovery will no longer enable USB storage.\n\nUSB drivers already loaded remain active until reboot. Other USB\nfeatures can still enable them when needed.\n\nDo you want to proceed?" 0 80); then
+				set_user_config "CONFIG_BOOT_USB_STORAGE" "n"
+				whiptail_type $BG_COLOR_MAIN_MENU --title 'Config change successful' \
+					--msgbox "USB storage for /boot disabled.\nSave the current configuration and reboot for this change to take\nfull effect. You may need to reseal the TPM secrets afterwards." 0 80
 			fi
 		fi
 		;;

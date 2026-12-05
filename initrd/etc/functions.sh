@@ -1720,6 +1720,17 @@ enable_usb_storage() {
 	fi
 }
 
+# Make external /boot storage available without entering the USB boot path.
+# An unset option preserves the existing on-demand USB storage behavior.
+enable_boot_usb_storage() {
+	TRACE_FUNC
+	if [ "${CONFIG_BOOT_USB_STORAGE:-n}" != "y" ]; then
+		return 0
+	fi
+	# Keep a loader's DIE/exit local so the caller can return to its menu.
+	(enable_usb && enable_usb_storage)
+}
+
 device_has_partitions() {
 	local DEVICE="$1"
 	# fdisk normally says "doesn't contain a valid partition table" for
@@ -2717,6 +2728,7 @@ mount_possible_boot_device() {
 # mount /boot if successful
 detect_boot_device() {
 	TRACE_FUNC
+	enable_boot_usb_storage || return 1
 	local devname mounted_boot_dev
 	DEBUG "CONFIG_BOOT_DEV=$CONFIG_BOOT_DEV"
 	# If /boot is already mounted and appears to be a valid boot tree, just

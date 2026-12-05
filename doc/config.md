@@ -23,6 +23,7 @@ Setting any of these at build time sets the default setting.
 | CONFIG_BASIC | 'Basic' mode - no tamper evident boot. |
 | CONFIG_BASIC_NO_AUTOMATIC_DEFAULT | In Basic mode: By default, Basic mode detects the default boot option during boot, so it does not need to be updated when the OS boot options change.  Enabling this setting uses a manually-specified boot option instead. |
 | CONFIG_BASIC_USB_AUTOBOOT | In Basic mode: Causes Heads to boot to a bootable USB flash drive by default if inserted.  Allows headless systems to perform OS recovery using appropriate bootable images designed for network recovery. |
+| CONFIG_BOOT_USB_STORAGE | Load USB controllers and storage drivers before normal `/boot` discovery or selection. Disabled when unset or `n`. This is separate from Basic mode USB autoboot and the live USB/ISO boot path. |
 
 :point_right: TODO: document these:
 
@@ -38,6 +39,36 @@ CONFIG_ROOT_DIRLIST
 CONFIG_USE_BLOB_JAIL
 CONFIG_USER_USB_KEYBOARD
 ```
+
+### USB storage for /boot
+
+For an installed OS whose `/boot` partition is on a USB drive, enable
+**USB storage for /boot** under **Options -> Change configuration settings**,
+then use **Change the /boot device** to select its partition. Connect the drive
+and unlock any hardware encryption before selecting it or starting Heads.
+Save the configuration through the normal menu to keep the setting across
+reboots. Boards can also set `CONFIG_BOOT_USB_STORAGE=y` as a build-time default.
+
+The option uses the existing USB controller and storage loaders. It does not
+enable USB keyboards or select the separate live USB/ISO boot path. Successful
+loading continues through normal boot verification and TPM unsealing.
+Existing error handling still applies; the generic console boot script enters
+recovery if loading the drivers fails.
+It does enable USB storage probing and filesystem parsing during Heads boot,
+so leave it disabled if `/boot` does not need USB storage.
+
+The existing loader waits up to eight seconds for USB storage only when loading
+the storage module for the first time. It does not wait for a particular
+configured partition. If the drive is missing, still locked, or appears late,
+connect and unlock it, then retry **Change the /boot device**. Disabling this
+setting stops automatic loading on later scans; it does not unload drivers
+already loaded in this session. Reboot to return to the initial driver state.
+
+Module loads are measured into PCR 5, and a saved configuration change affects
+PCR 7. Existing TPM secrets may need resealing after a firmware or configuration
+change. See [TPM sealing policies](tpm.md#sealing-policies). This option does not
+change the OS initramfs, embed a detached LUKS header, or change Qubes USB
+controller assignment; those are separate parts of the OS setup.
 
 ## Build configuration
 

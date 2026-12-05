@@ -1,0 +1,134 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+. /usr/local/lib/datashur-maint/common.sh
+
+verify_image() {
+    local ds_k=$1 ds_image="$DS_RAM/prova-$1.img"
+    ds_fresh_header
+    [[ -f $ds_image && ! -L $ds_image ]] || { ds_error 'RAM candidate image is missing.'; return 1; }
+    export TMPDIR="$DS_RAM/tmp"
+    lsinitrd -f luks/header.img "$ds_image" > "$DS_RAM/header-verifica.img"
+    cmp -s "$DS_RAM/header.img" "$DS_RAM/header-verifica.img" || {
+        ds_error 'The candidate header differs from the original.'; return 1;
+    }
+    lsinitrd -f etc/crypttab "$ds_image" > "$DS_RAM/crypttab-verifica"
+    ds_image_crypttab > "$DS_RAM/crypttab-attesa"
+    cmp -s "$DS_RAM/crypttab-attesa" "$DS_RAM/crypttab-verifica" || {
+        ds_error 'The candidate crypttab is incorrect.'; return 1;
+    }
+    lsinitrd -m "$ds_image" > "$DS_RAM/moduli-verifica"
+    local ds_module
+    for ds_module in crypt systemd-cryptsetup i18n qubes-pciback datashur-maint; do
+        grep -qx "$ds_module" "$DS_RAM/moduli-verifica" || {
+            ds_error "Required module missing: $ds_module"; return 1;
+        }
+    done
+}
+
+ds_host
+# Keep one lock file outside the workspace, including across prepare/finish.
+# Do not remove it: all invocations must lock the same inode.
+ds_lock=/run/datashur-maint.lock
+[[ ! -L $ds_lock && ( ! -e $ds_lock || -f $ds_lock ) ]] || {
+    ds_error 'Invalid maintenance lock file.'; exit 1;
+}
+exec {ds_lock_fd}>>"$ds_lock"
+flock -n "$ds_lock_fd" || {
+    ds_error 'Another datashur-maint operation is already running.'; exit 1;
+}
+case "${1:-}" in
+    prepare)
+        [[ $# == 2 ]] || { ds_error 'Usage: datashur-maint prepare /dev/xvdi'; exit 1; }
+        ds_boot
+        ds_swap
+        ds_crypttab
+        ds_device=$(readlink -e -- "$2")
+        ds_header_device "$ds_device"
+        [[ $(findmnt -nr -T /run -o FSTYPE) == tmpfs ]] || {
+            ds_error '/run must be tmpfs.'; exit 1;
+        }
+        [[ ! -L $DS_RAM ]] || { ds_error 'Invalid RAM workspace path.'; exit 1; }
+        if ! mountpoint -q "$DS_RAM"; then
+            install -d -m 700 "$DS_RAM"
+            [[ -z $(find "$DS_RAM" -mindepth 1 -maxdepth 1 -print -quit) ]] || {
+                ds_error 'RAM workspace is not mounted but is not empty: stop and check.'; exit 1;
+            }
+            mount -t tmpfs -o size=1G,noswap,mode=0700,nosuid,nodev tmpfs "$DS_RAM"
+        fi
+        ds_ram
+        [[ ! -L $DS_RAM/header.img && ! -L $DS_RAM/source-device && ! -L $DS_RAM/tmp ]] || exit 1
+        install -d -m 700 "$DS_RAM/tmp"
+        dd if="$ds_device" of="$DS_RAM/header.img" bs=1M count=32 iflag=fullblock status=none
+        chmod 600 "$DS_RAM/header.img"
+        printf '%s\n' "$ds_device" > "$DS_RAM/source-device"
+        ds_fresh_header
+        printf 'HEADER_READY_IN_RAM\n'
+        ;;
+    candidate)
+        [[ $# -le 2 ]] || exit 1
+        ds_k=${2:-$(uname -r)}
+        ds_boot
+        ds_swap
+        ds_ram
+        ds_crypttab
+        ds_kernel "$ds_k"
+        ds_fresh_header
+        export TMPDIR="$DS_RAM/tmp"
+        rm -f -- "$DS_RAM/verified-$ds_k.sha256"
+        dracut --force --fstab --tmpdir "$TMPDIR" "$DS_RAM/prova-$ds_k.img" "$ds_k"
+        verify_image "$ds_k"
+        sha256sum "$DS_RAM/prova-$ds_k.img" > "$DS_RAM/verified-$ds_k.sha256"
+        printf 'CANDIDATE_VERIFIED_IN_RAM\n'
+        ;;
+    activate)
+        [[ $# -le 2 ]] || exit 1
+        ds_k=${2:-$(uname -r)}
+        ds_boot
+        ds_swap
+        ds_ram
+        ds_crypttab
+        ds_kernel "$ds_k"
+        [[ -f $DS_RAM/verified-$ds_k.sha256 && ! -L $DS_RAM/verified-$ds_k.sha256 ]] || {
+            ds_error 'No verified rebuild found: run candidate.'; exit 1;
+        }
+        read -r ds_expected_hash ds_recorded_image < "$DS_RAM/verified-$ds_k.sha256"
+        [[ $ds_expected_hash =~ ^[a-f0-9]{64}$ &&
+           $ds_recorded_image == "$DS_RAM/prova-$ds_k.img" ]] || {
+            ds_error 'Invalid candidate checksum record: run candidate again.'; exit 1;
+        }
+        printf '%s  %s\n' "$ds_expected_hash" "$ds_recorded_image" | sha256sum --status -c -
+        verify_image "$ds_k"
+        # Keep the working directory on the mounted USB. No fallback to the
+        # underlying /boot directory if a normal unmount is attempted.
+        cd /boot
+        ds_boot
+        ds_destination="initramfs-$ds_k.img"
+        [[ -f $ds_destination && ! -L $ds_destination ]] || {
+            ds_error 'The expected active image is missing: activation stopped.'; exit 1;
+        }
+        ds_new=$(mktemp ".datashur-$ds_k.XXXXXX")
+        trap 'printf "DATASHUR: copy interrupted; any partial file is only on the USB drive: %s\n" "$ds_new" >&2' ERR
+        cat "$DS_RAM/prova-$ds_k.img" > "$ds_new"
+        chmod 600 "$ds_new"
+        cmp -s "$DS_RAM/prova-$ds_k.img" "$ds_new"
+        printf '%s  %s\n' "$ds_expected_hash" "$ds_new" | sha256sum --status -c -
+        sync -f "$ds_new"
+        mv -fT -- "$ds_new" "$ds_destination"
+        sync -f .
+        trap - ERR
+        printf 'IMAGE_ACTIVE_ON_USB\n'
+        ;;
+    finish)
+        [[ $# == 1 ]] || exit 1
+        ds_ram
+        umount "$DS_RAM"
+        rmdir "$DS_RAM"
+        printf 'RAM_WORKSPACE_UNMOUNTED\n'
+        ;;
+    *)
+        printf 'Usage: datashur-maint prepare DEVICE | candidate [KERNEL] | activate [KERNEL] | finish\n' >&2
+        exit 2
+        ;;
+esac
