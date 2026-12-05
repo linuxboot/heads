@@ -1673,8 +1673,13 @@ reseal_tpm_disk_decryption_key() {
 	fi
 
 	if ! grep -q /boot /proc/mounts; then
-		mount -o ro /boot ||
-			recovery "Unable to mount /boot"
+		if ! mount -o ro /boot; then
+      if [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ]; then
+        return 1
+      else
+        recovery "Unable to mount /boot"
+			fi
+		fi
 	fi
 
 	if [ -s /boot/kexec_key_devices.txt ] || [ -s /boot/kexec_key_lvm.txt ]; then

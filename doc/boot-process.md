@@ -80,6 +80,18 @@ and exports it as `HEADS_TTY` and `GPG_TTY`. This ensures that all interactive
 prompts and GPG operations reach the correct terminal regardless of stdout/stderr
 redirections.
 
+### Special case: Ignore missing boot device
+
+If `CONFIG_IGNORE_MISSING_BOOT_DEV="y"` is set some steps will be omitted
+or errors caused by missing boot device will be silenced:
+* TPM rollback preflight
+* Gpg key check
+* boot device detection and signature verification.
+
+By default, this config value is not set. Users can set it to perform firmware
+verification with TOTP or HOTP and boot from USB (or an incompatible OS without
+a separate boot partition). 
+
 ### TPM rollback preflight
 
 Before showing any menu, `gui-init` verifies that the TPM rollback counter is
