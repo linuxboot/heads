@@ -4,6 +4,10 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import signal
+import sys
+import time
 from pathlib import Path
 import subprocess
 import tempfile
@@ -114,6 +118,139 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(existing.read_text(), 'preserve')
             existing.unlink()
 
+    def test_failed_build_retry_keeps_distinct_logs(self):
+        M.install()
+        legacy = self.ram / 'exitrd-build-test.log'
+        legacy.write_bytes(b'earlier diagnostics')
+        with mock.patch.object(M, 'maintenance_guard'), \
+                mock.patch.object(M, 'SAFE_ENV', dict(M.SAFE_ENV, HOME=str(self.root))), \
+                mock.patch.object(M, 'BUILD', 'printf "inert failure\\n"; exit 7'):
+            for attempt in range(2):
+                with self.subTest(attempt=attempt):
+                    with self.assertRaises((M.IntegrationError, OSError)) as raised:
+                        M.candidate('test')
+                    self.assertIsInstance(raised.exception, M.IntegrationError)
+        logs = sorted(self.ram.glob('exitrd-build-test*.log'))
+        self.assertEqual(len(logs), 3)
+        self.assertEqual(legacy.read_bytes(), b'earlier diagnostics')
+        self.assertEqual([p.read_bytes() for p in logs if p != legacy], [b'inert failure\n'] * 2)
+
+    def test_query_timeout_allows_verifier_to_reap_separate_session_child(self):
+        self.run_interrupted_verifier(subprocess.TimeoutExpired)
+
+    def test_query_interrupt_allows_verifier_to_reap_separate_session_child(self):
+        self.run_interrupted_verifier(KeyboardInterrupt)
+
+    def run_interrupted_verifier(self, exception):
+        marker = self.root / 'child.pid'
+        verifier = self.root / 'inert-verifier.py'
+        # Exercise the actual verifier signal handler and bounded child reader.
+        child_code = 'import os,time; from pathlib import Path; Path(' + repr(str(marker)) + ').write_text(str(os.getpid())); time.sleep(20)'
+        verifier.write_text(
+            'import importlib.util,sys\n'
+            's=importlib.util.spec_from_file_location("v", ' + repr(str(BASE / 'exitrd/candidate-verify.py')) + ')\n'
+            'v=importlib.util.module_from_spec(s); s.loader.exec_module(v)\n'
+            'v.verify_candidate=lambda *a: v.bounded_command([sys.executable,"-c",' + repr(child_code) + '],64)\n'
+            'sys.exit(v.main(["--image","inert","--kernel","inert"]))\n')
+        real_popen = subprocess.Popen
+        def spawn(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            if exception is KeyboardInterrupt:
+                def interrupt(*args, **kwargs):
+                    deadline = time.monotonic() + 2
+                    while not marker.exists() and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    raise KeyboardInterrupt
+                process.communicate = interrupt
+            return process
+        child_pid = None
+        try:
+            with mock.patch.object(M.subprocess, 'Popen', side_effect=spawn), self.assertRaises(exception):
+                M.query([sys.executable, str(verifier)], timeout=.6)
+            self.assertTrue(marker.exists(), 'inert child must start before the timeout')
+            child_pid = int(marker.read_text())
+            state = Path('/proc') / str(child_pid) / 'stat'
+            self.assertFalse(state.exists(), 'verifier child was not reaped after the outer timeout')
+        finally:
+            if marker.exists():
+                child_pid = int(marker.read_text())
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_query_signal_at_spawn_handoff_reaps_the_child(self):
+        # Trace the real Popen constructor's return, before its caller receives
+        # the handle. This is the exact previously uncovered acquisition gap.
+        constructor = subprocess.Popen.__init__.__code__
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            started = []
+            def interrupted(sig, frame):
+                raise KeyboardInterrupt
+            old_handler = signal.signal(signum, interrupted)
+            installed = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+            def at_handoff(frame, event, arg):
+                if frame.f_code is constructor and event == 'return' and not started:
+                    process = frame.f_locals['self']
+                    if getattr(process, 'pid', None):
+                        started.append(process)
+                        os.kill(os.getpid(), signum)
+                return at_handoff
+            try:
+                with self.subTest(signal=signum):
+                    try:
+                        sys.settrace(at_handoff)
+                        with self.assertRaises(KeyboardInterrupt):
+                            M.query([sys.executable, '-c', 'import time; time.sleep(3)'])
+                    finally:
+                        sys.settrace(None)
+                    self.assertEqual(len(started), 1)
+                    self.assertIsNotNone(started[0].poll(), 'child escaped before query acquired its handle')
+                    self.assertEqual(installed, {sig: signal.getsignal(sig) for sig in installed})
+            finally:
+                sys.settrace(None)
+                signal.signal(signum, old_handler)
+                for process in started:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=2)
+                    process.stdout.close()
+                    process.stderr.close()
+
+    def test_query_spawn_preserves_child_signal_mask_and_exec_disposition(self):
+        blocked = sorted(int(sig) for sig in signal.pthread_sigmask(signal.SIG_BLOCK, []))
+        script = ('import json,signal; print(json.dumps({'
+                  '"blocked":sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK,[])),'
+                  '"term":signal.getsignal(signal.SIGTERM)}))')
+        previous = signal.signal(signal.SIGTERM, lambda sig, frame: None)
+        try:
+            result = json.loads(M.query([sys.executable, '-c', script]))
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        self.assertEqual(result, {'blocked': blocked, 'term': 0})
+
+    def test_query_force_kills_unresponsive_process_with_bounded_waits(self):
+        real_popen = subprocess.Popen
+        started, timeouts = [], []
+        def spawn(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            started.append(process)
+            real_wait = process.wait
+            def short_wait(timeout=None):
+                timeouts.append(timeout)
+                return real_wait(timeout=min(timeout, .1) if timeout is not None else None)
+            process.wait = short_wait
+            return process
+        script = 'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(20)'
+        with mock.patch.object(M.subprocess, 'Popen', side_effect=spawn):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                M.query([sys.executable, '-c', script], timeout=.3)
+        self.assertEqual(started[0].poll(), -signal.SIGKILL)
+        self.assertTrue(started[0].stdout.closed)
+        self.assertTrue(started[0].stderr.closed)
+        self.assertTrue(timeouts)
+        self.assertNotIn(None, timeouts, 'cleanup must never enter an unbounded Popen context wait')
+
     def test_invalid_kernel_is_rejected_before_commands(self):
         for kernel in ('../kernel', '/tmp/kernel', 'x;touch bad', '-x', 'x y', ''):
             with self.subTest(kernel=kernel), mock.patch.object(M, 'maintenance_guard') as guard:
@@ -170,6 +307,60 @@ class IntegrationTests(unittest.TestCase):
                 M.guarded(['inert'],self.ram/'build.log')
             kill.assert_called_once_with(1234,M.signal.SIGKILL)
         self.assertTrue((self.ram/'build.log').exists())
+
+    def test_guarded_signal_at_spawn_handoff_reaps_the_child(self):
+        # Removing spawn deferral must make the inert child survive the return.
+        constructor = subprocess.Popen.__init__.__code__
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            started = []
+            def interrupted(sig, frame):
+                raise KeyboardInterrupt
+            old_handler = signal.signal(signum, interrupted)
+            installed = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+            old_trace = sys.gettrace()
+            def at_handoff(frame, event, arg):
+                if frame.f_code is constructor and event == 'return' and not started:
+                    process = frame.f_locals['self']
+                    if getattr(process, 'pid', None):
+                        started.append(process)
+                        os.kill(os.getpid(), signum)
+                return at_handoff
+            try:
+                with self.subTest(signal=signum):
+                    try:
+                        sys.settrace(at_handoff)
+                        with self.assertRaises(KeyboardInterrupt):
+                            M.guarded([sys.executable, '-c', 'import time; time.sleep(3)'],
+                                      self.ram / f'handoff-{signum}.log')
+                    finally:
+                        sys.settrace(old_trace)
+                    self.assertEqual(len(started), 1)
+                    self.assertIsNotNone(started[0].poll(), 'build child escaped before guarded acquired its handle')
+                    self.assertEqual(installed, {sig: signal.getsignal(sig) for sig in installed})
+            finally:
+                sys.settrace(old_trace)
+                signal.signal(signum, old_handler)
+                for process in started:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=2)
+
+    def test_guarded_spawn_preserves_child_signal_state_and_log(self):
+        blocked = sorted(int(sig) for sig in signal.pthread_sigmask(signal.SIG_BLOCK, []))
+        script = ('import json,signal; print(json.dumps({'
+                  '"blocked":sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK,[])),'
+                  '"term":signal.getsignal(signal.SIGTERM)}))')
+        previous = signal.signal(signal.SIGTERM, lambda sig, frame: None)
+        log = self.ram / 'signal-state.log'
+        try:
+            M.guarded([sys.executable, '-c', script], log)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        self.assertEqual(json.loads(log.read_text()), {'blocked': blocked, 'term': 0})
+
+    def test_guarded_spawn_failure_preserves_original_error(self):
+        with self.assertRaises(FileNotFoundError):
+            M.guarded([str(self.root / 'absent-executable')], self.ram / 'spawn-failure.log')
 
     def test_cli_has_no_activation_or_automatic_enable(self):
         for action in ('activate','enable','reboot','poweroff','finish'):

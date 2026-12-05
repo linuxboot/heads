@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 FILES = {}  # populated by make-delivery.py
 BASELINE_PROFILES = []  # populated by make-delivery.py; never mixed across profiles
@@ -85,12 +86,80 @@ def targets():
     }
 
 
+@contextmanager
+def deferred_spawn_signals():
+    """Keep handled signals pending until the caller owns the child handle.
+
+    These CLI programs spawn on the main thread. Temporary Python handlers do
+    not block signals in the child: exec resets caught handlers to defaults.
+    Ignored/default dispositions are left unchanged, and no preexec_fn is used.
+    """
+    saved, pending = {}, []
+    def defer(signum, frame):
+        pending.append((signum, frame))
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            handler = signal.getsignal(signum)
+            if callable(handler):
+                saved[signum] = handler
+                signal.signal(signum, defer)
+        yield
+    finally:
+        # Spawn has finished. Block only while restoring every handler so an
+        # arriving signal cannot interrupt restoration halfway through. This
+        # mask is never active during Popen and is not inherited by its child.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, saved)
+        try:
+            for signum, handler in saved.items():
+                signal.signal(signum, handler)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        for signum, frame in pending:
+            saved[signum](signum, frame)
+
+
 def query(argv, timeout=30):
-    result = subprocess.run(argv, env=SAFE_ENV, stdin=subprocess.DEVNULL,
-                            capture_output=True, timeout=timeout, check=False)
-    if result.returncode:
-        raise IntegrationError(f'Check failed: {argv[0]} (exit {result.returncode}).')
-    return result.stdout.decode().strip()
+    # The verifier owns children in separate sessions. SIGTERM lets its signal
+    # handler unwind and reap them before a bounded forced-termination fallback.
+    process = None
+    try:
+        try:
+            with deferred_spawn_signals():
+                process = subprocess.Popen(argv, env=SAFE_ENV, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           start_new_session=True)
+            output, _ = process.communicate(timeout=timeout)
+        except BaseException:
+            if process is None:
+                raise
+            try:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            finally:
+                # Also covers an interruption during the graceful wait, and
+                # remaining children in this process group after its exit.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise
+        if process.returncode:
+            raise IntegrationError(f'Check failed: {argv[0]} (exit {process.returncode}).')
+        return output.decode().strip()
+    finally:
+        if process is not None:
+            process.stdout.close()
+            process.stderr.close()
 
 
 def trusted_parents(path):
@@ -331,13 +400,17 @@ def kernel_paths(kernel):
 def guarded(argv, log):
     """Keep dracut diagnostics only in the existing protected maintenance RAM."""
     with log.open('xb') as stream:
-        proc = subprocess.Popen(argv, env=SAFE_ENV, stdin=subprocess.DEVNULL,
-                                stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+        proc = None
         try:
+            with deferred_spawn_signals():
+                proc = subprocess.Popen(argv, env=SAFE_ENV, stdin=subprocess.DEVNULL,
+                                        stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
             result = proc.wait(timeout=600)
             if result:
                 raise IntegrationError(f'Build/verification interrupted ({result}); details remain only in {log}.')
         except BaseException:
+            if proc is None:
+                raise
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -417,7 +490,7 @@ def candidate(kernel):
     for path in (image, receipt, RAM / f'verified-{kernel}.sha256'):
         if path.exists() or path.is_symlink():
             raise IntegrationError(f'Earlier material exists: {path}. Refusing to overwrite it.')
-    log = RAM / f'exitrd-build-{kernel}.log'
+    log = RAM / f'exitrd-build-{kernel}-{uuid.uuid4().hex}.log'
     print('BUILDING_EXITRD_CANDIDATE_IN_RAM', flush=True)
     guarded(['/bin/bash', '-c', BUILD, 'exitrd-candidate', kernel], log)
     verify(kernel)
@@ -428,7 +501,7 @@ def main():
     args = sys.argv[1:]
     if (not args or args[0] not in actions or len(args) > 2
             or (len(args) == 2 and args[0] not in {'candidate', 'verify'})):
-        print('Usage: sudo python3 -I exitrd-r5.py check | install | candidate [KERNEL] | verify [KERNEL] | uninstall-staged', file=sys.stderr)
+        print('Usage: sudo python3 -I exitrd-r6.py check | install | candidate [KERNEL] | verify [KERNEL] | uninstall-staged', file=sys.stderr)
         return 2
     try:
         os.umask(0o077)

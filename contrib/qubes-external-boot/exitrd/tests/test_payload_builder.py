@@ -26,6 +26,38 @@ def inert_elf():
     return bytes(data)
 
 
+def shared_elf(needed=None, runpath=None, flags_1=0, interp=None):
+    """A synthetic ELF64 shared object; parsed only, never loaded or executed."""
+    data = bytearray(512)
+    data[:16] = b"\x7fELF\x02\x01\x01" + b"\0" * 9
+    struct.pack_into("<HHIQQQIHHHHHH", data, 16,
+                     3, 62, 1, 0, 64, 0, 0, 64, 56, 3 if interp else 2, 0, 0, 0)
+    strings = bytearray(b"\0")
+    dynamic = []
+    if needed is not None:
+        dynamic.append((1, len(strings)))
+        strings.extend(needed.encode("ascii") + b"\0")
+    if runpath is not None:
+        dynamic.append((29, len(strings)))
+        strings.extend(runpath.encode("ascii") + b"\0")
+    if flags_1:
+        dynamic.append((0x6FFFFFFB, flags_1))
+    dynamic.extend(((5, 0x1190), (10, len(strings)), (0, 0)))
+    struct.pack_into("<IIQQQQQQ", data, 64,
+                     1, 4, 0, 0x1000, 0, len(data), len(data), 0x1000)
+    struct.pack_into("<IIQQQQQQ", data, 120,
+                     2, 4, 256, 0x1100, 0, len(dynamic) * 16, len(dynamic) * 16, 8)
+    data[400:400 + len(strings)] = strings
+    if interp:
+        path = interp.encode("ascii") + b"\0"
+        struct.pack_into("<IIQQQQQQ", data, 176,
+                         3, 4, 448, 0x11C0, 0, len(path), len(path), 1)
+        data[448:448 + len(path)] = path
+    for index, item in enumerate(dynamic):
+        struct.pack_into("<qQ", data, 256 + 16 * index, *item)
+    return bytes(data)
+
+
 def minimal():
     entries = {".": b.Entry(".", stat.S_IFDIR | 0o755)}
     files = set(b.REQUIRED) | {"lib/dracut-lib.sh", "lib/dracut-dev-lib.sh", "lib/dracut/modules.txt", "var/lib/dracut/hooks/shutdown/25-dm-shutdown.sh", b.EMERGENCY_POLICY}
@@ -163,6 +195,24 @@ class ArchiveTests(unittest.TestCase):
         entries[b.EMERGENCY_POLICY] = regular(b.EMERGENCY_POLICY, b"rd.shell=1\n")
         with self.assertRaises(b.BuildError):
             b.validate_payload(entries)
+
+    def test_emergency_policy_requires_regular_file_with_exact_content(self):
+        variants = (None,
+                    b.Entry(b.EMERGENCY_POLICY, stat.S_IFDIR | 0o755),
+                    b.Entry(b.EMERGENCY_POLICY, stat.S_IFLNK | 0o777, b"../os-release"),
+                    regular(b.EMERGENCY_POLICY, b"", 0o600),
+                    regular(b.EMERGENCY_POLICY, b.EMERGENCY_CONTENT + b"\n", 0o600))
+        for policy in variants:
+            entries = minimal()
+            # Even a link resolving to the reviewed bytes must not stand in
+            # for the policy file itself.
+            entries["etc/os-release"] = regular("etc/os-release", b.EMERGENCY_CONTENT, 0o644)
+            if policy is None:
+                del entries[b.EMERGENCY_POLICY]
+            else:
+                entries[b.EMERGENCY_POLICY] = policy
+            with self.subTest(policy=policy), self.assertRaises(b.BuildError):
+                b.validate_payload(entries)
 
     def test_symlinks_resolve_inside_archive(self):
         entries = minimal()
@@ -367,26 +417,99 @@ class InvocationTests(unittest.TestCase):
             b.validate_payload(entries)
 
     def test_elf_private_library_runpath(self):
-        blob = bytearray(512)
-        blob[:6] = b"\x7fELF\x02\x01"
-        struct.pack_into("<H", blob, 18, 62)
-        struct.pack_into("<Q", blob, 32, 64)
-        struct.pack_into("<HH", blob, 54, 56, 2)
-        struct.pack_into("<IIQQQQQQ", blob, 64, 1, 0, 0, 0x1000, 0, len(blob), len(blob), 1)
-        struct.pack_into("<IIQQQQQQ", blob, 120, 2, 0, 256, 0x1100, 0, 80, 80, 1)
-        strings = b"\0private.so\0$ORIGIN/../private\0"
-        blob[400:400 + len(strings)] = strings
-        for index, item in enumerate(((1, 1), (5, 0x1190), (10, len(strings)), (29, 12), (0, 0))):
-            struct.pack_into("<qQ", blob, 256 + 16 * index, *item)
-        self.assertEqual(b.elf_dependencies(bytes(blob)), (None, ["private.so"], ["$ORIGIN/../private"]))
+        blob = shared_elf("private.so", "$ORIGIN/../private")
+        self.assertEqual(b.elf_dependencies(blob), (None, ["private.so"], ["$ORIGIN/../private"]))
         entries = minimal()
-        entries["usr/bin/cat"] = regular("usr/bin/cat", bytes(blob))
+        entries["usr/bin/cat"] = regular("usr/bin/cat", blob)
         entries["usr/private"] = b.Entry("usr/private", stat.S_IFDIR | 0o755)
-        entries["usr/private/private.so"] = regular("usr/private/private.so", b"dummy library")
+        entries["usr/private/private.so"] = regular("usr/private/private.so", shared_elf(), 0o644)
         b.validate_payload(entries)
         del entries["usr/private/private.so"]
         with self.assertRaises(b.BuildError):
             b.validate_payload(entries)
+
+    def test_elf_needed_requires_compatible_shared_object_in_each_search_path(self):
+        wrong_type = bytearray(shared_elf())
+        struct.pack_into("<H", wrong_type, 16, 2)  # ET_EXEC, not ET_DYN
+        wrong_machine = bytearray(shared_elf())
+        struct.pack_into("<H", wrong_machine, 18, 183)  # AArch64
+        wrong_class = bytearray(shared_elf())
+        wrong_class[4] = 1  # ELF32
+        variants = (b"dummy library", b"", b"#!/bin/sh\nexit 0\n", b"\x7fELF",
+                    bytes(wrong_type), bytes(wrong_machine), bytes(wrong_class))
+        for directory in ("usr/lib64", "lib64", "usr/lib", "lib", "usr/private"):
+            for content in variants:
+                entries = minimal()
+                entries["usr/bin/cat"] = regular("usr/bin/cat", shared_elf("private.so", "$ORIGIN/../private"))
+                entries[directory] = b.Entry(directory, stat.S_IFDIR | 0o755)
+                name = directory + "/private.so"
+                entries[name] = regular(name, content, 0o644)
+                with self.subTest(directory=directory, content=content[:20]), self.assertRaises(b.BuildError):
+                    b.validate_payload(entries)
+
+    def test_elf_needed_accepts_shared_object_and_symlink_in_standard_path(self):
+        entries = minimal()
+        entries["usr/bin/cat"] = regular("usr/bin/cat", shared_elf("private.so"))
+        entries["usr/lib64"] = b.Entry("usr/lib64", stat.S_IFDIR | 0o755)
+        entries["usr/lib64/private.so.1"] = regular("usr/lib64/private.so.1", shared_elf(), 0o644)
+        entries["usr/lib64/private.so"] = b.Entry("usr/lib64/private.so", stat.S_IFLNK | 0o777, b"private.so.1")
+        b.validate_payload(b.parse_newc(b.pack_newc(entries)))
+
+    def test_elf_needed_selects_runpath_before_standard_collision(self):
+        for private_content, standard_content, accepted in (
+                (b"not a shared library", shared_elf(), False),
+                (shared_elf(), b"not a shared library", True)):
+            entries = minimal()
+            entries["usr/bin/cat"] = regular("usr/bin/cat", shared_elf("private.so", "$ORIGIN/../private"))
+            for directory, content in (("usr/private", private_content), ("usr/lib64", standard_content)):
+                entries[directory] = b.Entry(directory, stat.S_IFDIR | 0o755)
+                name = directory + "/private.so"
+                entries[name] = regular(name, content, 0o644)
+            with self.subTest(accepted=accepted):
+                if accepted:
+                    b.validate_payload(entries)
+                else:
+                    with self.assertRaises(b.BuildError):
+                        b.validate_payload(entries)
+
+    def test_elf_needed_rejects_unloadable_dynamic_objects_and_pie(self):
+        header_only = bytearray(shared_elf()[:64])
+        struct.pack_into("<H", header_only, 56, 0)
+        no_load = bytearray(shared_elf())
+        struct.pack_into("<I", no_load, 64, 0)
+        undersized_load = bytearray(shared_elf())
+        struct.pack_into("<Q", undersized_load, 64 + 40, 0)
+        no_dynamic = bytearray(shared_elf())
+        struct.pack_into("<I", no_dynamic, 120, 0)
+        unmapped_dynamic = bytearray(shared_elf())
+        struct.pack_into("<Q", unmapped_dynamic, 120 + 16, 0x2000)
+        mismapped_dynamic = bytearray(shared_elf())
+        struct.pack_into("<Q", mismapped_dynamic, 120 + 16, 0x1110)
+        empty_dynamic = bytearray(shared_elf())
+        struct.pack_into("<Q", empty_dynamic, 120 + 32, 0)
+        unterminated_dynamic = bytearray(shared_elf())
+        struct.pack_into("<qQ", unterminated_dynamic, 256 + 32, 21, 0)
+        duplicate_dynamic = bytearray(shared_elf())
+        struct.pack_into("<H", duplicate_dynamic, 56, 3)
+        duplicate_dynamic[176:232] = duplicate_dynamic[120:176]
+        variants = (header_only, no_load, undersized_load, no_dynamic, unmapped_dynamic,
+                    mismapped_dynamic, empty_dynamic, unterminated_dynamic,
+                    duplicate_dynamic, shared_elf(flags_1=0x08000000))
+        for number, content in enumerate(variants):
+            entries = minimal()
+            entries["usr/bin/cat"] = regular("usr/bin/cat", shared_elf("private.so"))
+            entries["usr/lib64"] = b.Entry("usr/lib64", stat.S_IFDIR | 0o755)
+            entries["usr/lib64/private.so"] = regular("usr/lib64/private.so", bytes(content), 0o644)
+            with self.subTest(number=number), self.assertRaises(b.BuildError):
+                b.validate_payload(entries)
+
+    def test_elf_needed_accepts_dual_purpose_shared_library_with_interpreter(self):
+        entries = minimal()
+        entries["usr/bin/cat"] = regular("usr/bin/cat", shared_elf("private.so"))
+        entries["usr/lib64"] = b.Entry("usr/lib64", stat.S_IFDIR | 0o755)
+        entries["usr/lib64/private.so"] = regular("usr/lib64/private.so", shared_elf(interp="/usr/lib64/ld.so"))
+        entries["usr/lib64/ld.so"] = regular("usr/lib64/ld.so", shared_elf())
+        b.validate_payload(entries)
 
     def test_ram_workdir_rejects_disk_mount_and_accepts_noswap(self):
         info = type("Info", (), {"st_mode": stat.S_IFDIR | 0o700, "st_uid": 0})()

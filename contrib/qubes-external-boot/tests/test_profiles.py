@@ -50,10 +50,28 @@ class ProfileTests(unittest.TestCase):
             return '\n'.join(M.PACKAGES)
         raise AssertionError('Unexpected host command: ' + repr(argv))
 
+    @contextlib.contextmanager
+    def selinux_disabled(self):
+        # Only acceptance fixtures model a disabled host. Keep every other path
+        # probe real, and retain the production refusal when SELinux is enabled.
+        original_exists = Path.exists
+        def exists(path):
+            return False if str(path) == '/sys/fs/selinux/enforce' else original_exists(path)
+        with mock.patch.object(Path, 'exists', exists):
+            yield
+
+    def test_enabled_selinux_is_rejected(self):
+        original_exists = Path.exists
+        def exists(path):
+            return True if str(path) == '/sys/fs/selinux/enforce' else original_exists(path)
+        with mock.patch.object(Path, 'exists', exists), self.assertRaisesRegex(M.IntegrationError, 'SELinux'):
+            M.host_check()
+
     def test_both_complete_profiles_accepted(self):
         for expected, files in [('original', self.files_a), ('reviewed', self.files_b)]:
             self.files = dict(files)
-            self.assertEqual(M.host_check(), expected)
+            with self.selinux_disabled():
+                self.assertEqual(M.host_check(), expected)
 
     def test_mixed_profile_rejected_before_host_commands(self):
         self.files[str(M.COMMON)] = self.files_a[str(M.COMMON)]
@@ -105,7 +123,7 @@ class ProfileTests(unittest.TestCase):
                 M.host_check()
         self.query.assert_not_called()
 
-    def test_generated_public_profile_matches_actual_shipped_sources(self):
+    def test_generated_current_profile_matches_actual_shipped_sources(self):
         data = (BASE / 'datashur/common.sh').read_bytes()
         for name, value in IDS.items():
             data = data.replace(f'<{name}>'.encode(), value.encode())
@@ -115,8 +133,8 @@ class ProfileTests(unittest.TestCase):
                  '/etc/dracut.conf.d/99-datashur-maint.conf': '99-datashur-maint.conf'}
         files.update({path: (BASE / 'datashur' / name).read_bytes() for path, name in names.items()})
         self.files = files
-        with mock.patch.object(M, 'BASELINE_PROFILES', json.loads((BASE / 'baseline-profiles.json').read_text())):
-            self.assertEqual(M.host_check(), 'reviewed-public')
+        with self.selinux_disabled(), mock.patch.object(M, 'BASELINE_PROFILES', json.loads((BASE / 'baseline-profiles.json').read_text())):
+            self.assertEqual(M.host_check(), 'reviewed-r6')
 
 class StateAndLockTests(unittest.TestCase):
     def setUp(self):

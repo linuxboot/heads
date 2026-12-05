@@ -318,35 +318,56 @@ def validate_paths(entries):
             raise BuildError("Archive member is stored below a symlink: " + name)
 
 
-def elf_dependencies(data):
+def elf_dependencies(data, *, shared_object=False):
     """Read x86_64 ELF interpreter/DT_NEEDED; never execute a copied binary."""
     if not data.startswith(b"\x7fELF"):
+        if shared_object:
+            raise BuildError("ELF dependency is not an ELF shared object")
         return None, [], []
     if len(data) < 64 or data[4:6] != b"\x02\x01" or struct.unpack_from("<H", data, 18)[0] != 62:
         raise BuildError("Unsupported or malformed ELF in payload")
+    if shared_object and struct.unpack_from("<H", data, 16)[0] != 3:  # ET_DYN
+        raise BuildError("ELF dependency is not a shared object")
     phoff = struct.unpack_from("<Q", data, 32)[0]
     phentsize, phnum = struct.unpack_from("<HH", data, 54)
     if phentsize != 56 or phnum > 128 or phoff + phnum * phentsize > len(data):
         raise BuildError("Invalid ELF program headers")
-    loads, dynamic, interp = [], None, None
+    loads, dynamic, dynamic_mapping, interp = [], None, None, None
     for i in range(phnum):
-        kind, _, offset, vaddr, _, size, _, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + i * 56)
+        kind, _, offset, vaddr, _, size, memsize, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + i * 56)
         if offset + size > len(data):
             raise BuildError("Truncated ELF segment")
         if kind == 1:
+            if shared_object and size > memsize:
+                raise BuildError("ELF shared object has an invalid loadable segment")
             loads.append((vaddr, size, offset))
         elif kind == 2:
+            if shared_object and dynamic is not None:
+                raise BuildError("ELF shared object has multiple dynamic segments")
             dynamic = data[offset:offset + size]
+            dynamic_mapping = vaddr, size, offset
         elif kind == 3:
             interp = data[offset:offset + size].rstrip(b"\0").decode("ascii")
+    if shared_object:
+        if not any(size for _, size, _ in loads) or not dynamic:
+            raise BuildError("ELF shared object lacks loadable or dynamic metadata")
+        dynaddr, dynsize, dynoffset = dynamic_mapping
+        if not any(vaddr <= dynaddr and dynaddr + dynsize <= vaddr + size
+                   and dynoffset == offset + dynaddr - vaddr
+                   for vaddr, size, offset in loads):
+            raise BuildError("ELF shared object's dynamic metadata is not loadable")
     needed, search_offsets, straddr, strsize = [], [], None, None
+    terminated = False
     if dynamic:
         if len(dynamic) % 16:
             raise BuildError("Invalid ELF dynamic section")
         for offset in range(0, len(dynamic), 16):
             tag, value = struct.unpack_from("<qQ", dynamic, offset)
             if tag == 0:
+                terminated = True
                 break
+            if shared_object and tag == 0x6FFFFFFB and value & 0x08000000:  # DT_FLAGS_1 / DF_1_PIE
+                raise BuildError("ELF dependency is a PIE executable")
             if tag == 1:
                 needed.append(value)
             elif tag == 5:
@@ -355,6 +376,8 @@ def elf_dependencies(data):
                 strsize = value
             elif tag in (15, 29):
                 search_offsets.append(value)
+    if shared_object and not terminated:
+        raise BuildError("ELF shared object's dynamic metadata lacks DT_NULL")
     if not needed and not search_offsets:
         return interp, [], []
     strings = None
@@ -382,8 +405,11 @@ def elf_dependencies(data):
 
 def validate_payload(entries):
     validate_paths(entries)
-    if EMERGENCY_POLICY not in entries:
+    policy = entries.get(EMERGENCY_POLICY)
+    if policy is None:
         raise BuildError("Shutdown emergency policy absent")
+    if not stat.S_ISREG(policy.mode) or policy.data != EMERGENCY_CONTENT:
+        raise BuildError("Shutdown emergency policy must be a regular file with reviewed content")
     for name in REQUIRED:
         target = entries[resolve_entry(entries, name)]
         if not stat.S_ISREG(target.mode) or not target.mode & 0o111 or not target.data:
@@ -404,17 +430,22 @@ def validate_payload(entries):
             if not stat.S_ISREG(dependency.mode):
                 raise BuildError("ELF loader is not a regular file")
         for soname in needed:
-            library_paths = ["/usr/lib64", "/lib64", "/usr/lib", "/lib"]
+            library_paths = []
             for path in search_paths:
                 origin = "/" + str(PurePosixPath(entry.name).parent)
                 expanded = path.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
                 if not expanded.startswith("/") or "$" in expanded or not expanded:
                     raise BuildError("Unsupported dynamic-library search path")
                 library_paths.append(expanded)
+            library_paths.extend(("/usr/lib64", "/lib64", "/usr/lib", "/lib"))
             found = False
             for directory in library_paths:
                 candidate = resolve_entry(entries, directory + "/" + soname, allow_missing=True)
                 if candidate in entries and stat.S_ISREG(entries[candidate].mode):
+                    library = entries[candidate]
+                    # Reuse the same architecture/header checks even when the
+                    # dependency precedes its own iteration through entries.
+                    elf_dependencies(library.data, shared_object=True)
                     found = True
                     break
             if not found:

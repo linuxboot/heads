@@ -1,46 +1,88 @@
-# External boot maintenance and exitrd sources
+# External boot maintenance and exitrd corrections (R6)
 
-This review package contains the four published dom0 maintenance components,
-the five exitrd R4 components tested on the V560TU, and a bounded R5 revision of
-the exitrd installer. The component source files retain their original bytes.
+This package revises the sources published in Heads PR #2275. It includes the
+previous wiki fixes for maintenance locking and activation-copy hash checks,
+and the subsequent review fixes for exitrd validation, process cleanup, retry
+logs, dracut configuration and tests.
 
-## Exitrd installer compatibility
+The R6 maintenance and exitrd code has been installed and tested on the V560TU
+with Qubes kernel 6.18.64-1.qubes.fc41.x86_64. The candidate passed the separate
+exitrd verification before activation. The subsequent boot completed with DUK
+unsealing and an exitrd READY marker matching the verified payload. The shutdown
+recording shows the return to initrd, unmount of /oldroot and the device-mapper
+teardown stage before poweroff. These tests used the existing Dasharo Heads
+0.9.1 firmware; the proposed Heads USB-storage firmware patch still needs its
+own hardware boot and TPM-unseal test.
 
-R5 recognizes either of two complete prerequisite versions: the original V56
-maintenance files, or the published version with the maintenance lock and
-temporary-copy checksum check. It validates each complete set and rejects a mix
-of versions. The four UUID assignments in `common.sh` are parsed as literal
-values, never executed, and checked separately from the remaining source bytes.
-The root UUID must match the running system.
+The final security pass also covers a handled signal arriving while the trial
+builder starts its child process: cleanup retains the process handle and stops
+the child before the operation unwinds. Validation assumes trusted dom0 build
+tools and sources. It checks payload structure, dependencies, selected source
+bytes and excluded paths; it does not authenticate arbitrary root-supplied
+payload code or prove that renamed data contains no secret.
 
-This installer adds or verifies the five exitrd components. It does not upgrade
-the four maintenance prerequisites. `datashur/` contains their published source
-version, with UUID placeholders to configure for the intended installation.
+## Local update and recovery
+
+`v56-maint-r6.py` is the standalone local updater. Its `check` action reads the
+installed code and system identity without changing files. Its `apply` action
+backs up the existing code and replaces only recognized maintenance/exitrd
+components. `rollback BACKUP` restores the saved code and permissions after
+checking every affected file. The backup contains code and installation UUIDs,
+not the LUKS header, DUK, ROM or initramfs.
+
+The printed recovery command assumes that `v56-maint-r6.py` is in the current
+user's home directory. If it is stored elsewhere, use its actual path in that
+command.
+
+The updater preserves the four UUID assignments and the existing automatic
+exitrd configuration. It temporarily blocks the maintenance CLI first and both
+dracut module entrypoints while files are replaced, then publishes the complete
+corrected module entrypoints and restores the CLI last.
+A failed operation can be recovered from the durable backup. An interrupted
+update must be recovered before another build. Recovery preserves any retained
+maintenance RAM workspace; it requires the related processes to be idle. Normal kernel updates, direct
+dracut invocations and older maintenance commands must remain idle.
+
+Installing code does not rebuild the boot image or replace the exitrd already
+retained in RAM. A candidate build, verification, backed-up activation and a
+physical boot/shutdown test are subsequent steps.
+
+## Exitrd trial installer compatibility
+
+The separate `exitrd-r6.py` retains the R5 trial interface. It recognizes complete
+`original-v56`, `reviewed-public` and `reviewed-r6` maintenance profiles and
+rejects mixed versions. UUID assignments are parsed as literal values, never
+executed, and the root UUID must match the running system.
+
+The trial installer adds or verifies the five exitrd components. It does not
+upgrade differing installed files; use the local updater for that operation.
+`datashur/` contains the current sources with UUID placeholders. Historical
+profile hashes remain available so an existing installation can be recognized.
 
 The reviewed package versions remain dracut 103-4.fc41, systemd
 256.17-1.fc41 and util-linux 2.40.4-1.fc41. SELinux support is unchanged. This is
 a targeted implementation for review, not a distribution-independent installer.
 
-## Commands on the intended dom0
+## Separate trial commands on the intended dom0
 
 After reviewing the source, the inspection command is:
 
 ```sh
-sudo python3 -I exitrd-r5.py check
+sudo python3 -I exitrd-r6.py check
 ```
 
 It reports the recognized prerequisite profile and exitrd state without creating
 locks or changing files. The installation command is:
 
 ```sh
-sudo python3 -I exitrd-r5.py install
+sudo python3 -I exitrd-r6.py install
 ```
 
 Installation preserves existing identical components and refuses to overwrite
 different files. If automatic inclusion is already enabled, only a complete,
 identical installation is accepted and no components are rewritten. With no
 automatic inclusion configuration present, the original staged-installation
-behavior is retained. R5 does not create the automatic inclusion configuration.
+behavior is retained. The trial installer does not create the automatic inclusion configuration.
 
 Mutating operations acquire both the maintenance lock and the earlier exitrd
 installer lock. Run the installer while normal kernel updates and direct dracut
@@ -66,6 +108,7 @@ From this directory:
 
 ```sh
 python3 make-delivery.py
+python3 make-local-delivery.py
 python3 -B -m unittest discover -s tests -p 'test_*.py'
 python3 -B -m unittest discover -s exitrd/tests -p 'test_*.py'
 ```

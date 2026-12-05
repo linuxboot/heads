@@ -10,6 +10,7 @@ import signal
 import stat
 import struct
 import sys
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -213,6 +214,82 @@ class CandidateBoundaryTests(unittest.TestCase):
                                          ('raise SystemExit(4)', 3, 'could not be read')):
             with self.subTest(script=script), self.assertRaisesRegex(v.VerifyError, message):
                 v.bounded_command([sys.executable, '-c', script], 10, timeout=timeout)
+
+    def test_signal_at_spawn_handoff_reaps_the_child(self):
+        constructor = subprocess.Popen.__init__.__code__
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            started = []
+            def interrupted(sig, frame):
+                raise v.VerifyError('inert interruption')
+            old_handler = signal.signal(signum, interrupted)
+            installed = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+            def at_handoff(frame, event, arg):
+                if frame.f_code is constructor and event == 'return' and not started:
+                    process = frame.f_locals['self']
+                    if getattr(process, 'pid', None):
+                        started.append(process)
+                        os.kill(os.getpid(), signum)
+                return at_handoff
+            try:
+                with self.subTest(signal=signum):
+                    try:
+                        sys.settrace(at_handoff)
+                        with self.assertRaises(v.VerifyError):
+                            v.bounded_command([sys.executable, '-c', 'import time; time.sleep(3)'], 64)
+                    finally:
+                        sys.settrace(None)
+                    self.assertEqual(len(started), 1)
+                    self.assertIsNotNone(started[0].poll(), 'child escaped before verifier acquired its handle')
+                    self.assertEqual(installed, {sig: signal.getsignal(sig) for sig in installed})
+            finally:
+                sys.settrace(None)
+                signal.signal(signum, old_handler)
+                for process in started:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=2)
+                    process.stdout.close()
+
+    def test_spawn_preserves_child_signal_mask_and_exec_disposition(self):
+        blocked = sorted(int(sig) for sig in signal.pthread_sigmask(signal.SIG_BLOCK, []))
+        script = ('import json,signal; print(json.dumps({'
+                  '"blocked":sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK,[])),'
+                  '"term":signal.getsignal(signal.SIGTERM)}))')
+        previous = signal.signal(signal.SIGTERM, lambda sig, frame: None)
+        try:
+            result = json.loads(v.bounded_command([sys.executable, '-c', script], 256))
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        self.assertEqual(result, {'blocked': blocked, 'term': 0})
+
+    def test_selector_setup_failure_reaps_started_child(self):
+        # A short-lived inert child makes the old unbounded __exit__ safe to
+        # reproduce: it must be killed, rather than allowed to finish normally.
+        real_popen = subprocess.Popen
+        for boundary in ('create', 'register', 'interrupt'):
+            started = []
+            def spawn(*args, **kwargs):
+                process = real_popen(*args, **kwargs)
+                started.append(process)
+                return process
+            failure = KeyboardInterrupt if boundary == 'interrupt' else OSError
+            with self.subTest(boundary=boundary), patch.object(v.subprocess, 'Popen', side_effect=spawn):
+                if boundary == 'create':
+                    problem = patch.object(v.selectors, 'DefaultSelector', side_effect=OSError('inert selector failure'))
+                else:
+                    problem = patch.object(v.selectors.DefaultSelector, 'register', side_effect=failure('inert registration failure'))
+                try:
+                    with problem, self.assertRaises(failure):
+                        v.bounded_command([sys.executable, '-c', 'import time; time.sleep(.6)'], 64)
+                    self.assertEqual(started[0].poll(), -signal.SIGKILL)
+                    self.assertTrue(started[0].stdout.closed)
+                finally:
+                    # Keep regression runs safe even against the unfixed code.
+                    for process in started:
+                        if process.poll() is None:
+                            process.kill()
+                        process.wait(timeout=2)
+                        process.stdout.close()
 
     def test_plain_or_nested_mount_is_rejected(self):
         root = '/run/datashur-maint'

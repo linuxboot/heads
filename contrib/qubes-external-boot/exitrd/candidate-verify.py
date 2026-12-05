@@ -9,6 +9,7 @@ No shutdown program, copied executable, volume operation or image build runs.
 """
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -137,45 +138,91 @@ def hash_fd(fd):
         value.update(block)
 
 
+@contextmanager
+def deferred_spawn_signals():
+    """Keep handled signals pending until the caller owns the child handle.
+
+    These CLI programs spawn on the main thread. Temporary Python handlers do
+    not block signals in the child: exec resets caught handlers to defaults.
+    Ignored/default dispositions are left unchanged, and no preexec_fn is used.
+    """
+    saved, pending = {}, []
+    def defer(signum, frame):
+        pending.append((signum, frame))
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            handler = signal.getsignal(signum)
+            if callable(handler):
+                saved[signum] = handler
+                signal.signal(signum, defer)
+        yield
+    finally:
+        # Spawn has finished. Block only while restoring every handler so an
+        # arriving signal cannot interrupt restoration halfway through. This
+        # mask is never active during Popen and is not inherited by its child.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, saved)
+        try:
+            for signum, handler in saved.items():
+                signal.signal(signum, handler)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        for signum, frame in pending:
+            saved[signum](signum, frame)
+
+
 def bounded_command(argv, limit, *, pass_fds=(), timeout=180):
     """Bound stdout while reading; do not capture or expose command stderr."""
     env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C',
            'LANG': 'C', 'HOME': '/', 'TMPDIR': str(RAM / 'tmp')}
-    with subprocess.Popen(argv, cwd='/', env=env, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          pass_fds=pass_fds, start_new_session=True) as process:
+    process, selector = None, None
+    completed = False
+    try:
+        with deferred_spawn_signals():
+            process = subprocess.Popen(argv, cwd='/', env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       pass_fds=pass_fds, start_new_session=True)
+        # Selector construction and registration can fail after the child starts.
+        # They therefore belong inside the same cleanup scope as the read loop.
         selector = selectors.DefaultSelector()
         selector.register(process.stdout, selectors.EVENT_READ)
         output = bytearray()
         deadline = time.monotonic() + timeout
-        completed = False
-        try:
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise VerifyError('Member read timed out')
-                for key, _ in selector.select(remaining):
-                    block = os.read(key.fd, min(65536, limit + 1 - len(output)))
-                    if not block:
-                        selector.unregister(key.fileobj)
-                    else:
-                        output.extend(block)
-                        if len(output) > limit:
-                            raise VerifyError('Selected member exceeds its size limit')
+        while selector.get_map():
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or process.wait(timeout=remaining) != 0:
-                raise VerifyError('Selected member could not be read')
-            completed = True
-            return bytes(output)
-        finally:
-            selector.close()
-            # Also terminate decompressor/cpio descendants if the reader failed.
-            if not completed:
+            if remaining <= 0:
+                raise VerifyError('Member read timed out')
+            for key, _ in selector.select(remaining):
+                block = os.read(key.fd, min(65536, limit + 1 - len(output)))
+                if not block:
+                    selector.unregister(key.fileobj)
+                else:
+                    output.extend(block)
+                    if len(output) > limit:
+                        raise VerifyError('Selected member exceeds its size limit')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or process.wait(timeout=remaining) != 0:
+            raise VerifyError('Selected member could not be read')
+        completed = True
+        return bytes(output)
+    finally:
+        try:
+            # Terminate first: even selector.close failure must not skip cleanup.
+            if process is not None and not completed:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                process.wait()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            try:
+                if selector is not None:
+                    selector.close()
+            finally:
+                if process is not None:
+                    process.stdout.close()
 
 
 def extract_member(fd, name):

@@ -28,9 +28,9 @@ def main():
                 and node.targets[0].id in {'FILES', 'BASELINE_PROFILES'}}
     if embedded != {'FILES': files, 'BASELINE_PROFILES': profiles}:
         raise ValueError('Embedded sources differ')
-    destination = HERE / 'exitrd-r5.py'
+    destination = HERE / 'exitrd-r6.py'
     destination.write_text(source)
-    print('Generated exitrd-r5.py; SHA256 ' + hashlib.sha256(destination.read_bytes()).hexdigest())
+    print('Generated exitrd-r6.py; SHA256 ' + hashlib.sha256(destination.read_bytes()).hexdigest())
 
 if __name__ == '__main__':
     main()
