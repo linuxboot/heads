@@ -39,6 +39,8 @@ PENDING = {'prepared', 'applying', 'rolling-back'}
 STATES = PENDING | {'applied', 'rolled-back'}
 MAX_BACKUP = 4 * 1024 * 1024
 PROFILE_PAIRS = {('original-v56', 'original-r4'), ('reviewed-public', 'original-r4'),
+                 # The trial installer adds current exitrd to either old CLI.
+                 ('original-v56', 'fixed'), ('reviewed-public', 'fixed'),
                  ('reviewed-r6', 'fixed')}
 
 
@@ -101,10 +103,11 @@ def require_private(path, directory=False):
 
 
 def process_identity(pid):
-    fields = (PROC / str(pid) / 'stat').read_text().rsplit(') ', 1)[-1].split()
+    # The parenthesized process name is arbitrary bytes; numeric fields are ASCII.
+    fields = (PROC / str(pid) / 'stat').read_bytes().rsplit(b') ', 1)[-1].split()
     need(len(fields) >= 20 and fields[1].isdigit() and fields[19].isdigit(),
          'Cannot inspect the process ancestry.')
-    return int(fields[1]), fields[19]
+    return int(fields[1]), fields[19].decode('ascii')
 
 
 def ancestors():
@@ -186,7 +189,7 @@ def processes_idle():
             continue
         try:
             argv = (process / 'cmdline').read_bytes().split(b'\0')
-            comm = (process / 'comm').read_text().strip()
+            comm = (process / 'comm').read_bytes().decode('utf-8', 'replace').strip()
             if int(process.name) in own and process_identity(int(process.name))[1] == own[int(process.name)]:
                 if int(process.name) == os.getpid() or own_sudo_wrapper(process, argv, comm, invocation):
                     continue
@@ -253,9 +256,10 @@ def check():
 
 def replace_file(path, data, mode):
     core.trusted_parents(path)
+    staging = core.staging_directory(path)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(prefix='.v56-r6-', dir=path.parent, delete=False) as out:
+        with tempfile.NamedTemporaryFile(prefix='.v56-r6-', dir=staging, delete=False) as out:
             temporary = Path(out.name)
             os.fchmod(out.fileno(), mode)
             out.write(data)
@@ -263,7 +267,7 @@ def replace_file(path, data, mode):
             os.fsync(out.fileno())
         os.replace(temporary, path)
         temporary = None
-        core.fsync_dir(path.parent)
+        core.fsync_publication(path, staging)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -337,19 +341,34 @@ def restore(path):
         print('CODE_ALREADY_ROLLED_BACK; no sources or backup records changed.')
         return
     # Complete global preflight: never overwrite an owner's subsequent changes.
+    current_data = {}
     for p, b in old.items():
         item = record['files'][str(p)]
         current = core.trusted_bytes(p)
+        current_data[p] = current
         need(current == b or core.sha(current) == item['new_sha256'] or (p in gate_paths() and current == GATE),
              f'Later change at {p}; refusing to overwrite it.')
         need(stat.S_IMODE(p.lstat().st_mode) == item['mode'], f'Permissions changed at {p}.')
+    writes = [p for p in old if p in gate_paths() or current_data[p] != old[p]]
+    try:
+        for p in writes:
+            core.staging_directory(p)
+    except core.IntegrationError as exc:
+        raise core.IntegrationError(
+            f'{exc} Rollback stopped before changing sources or the backup record. '
+            'For a backup from an older updater, recover with the saved older updater: '
+            f'sudo python3 -I /path/to/saved-older-v56-maint-r6.py rollback {path}. '
+            'Use its actual saved path and finish recovery before replacing that updater.') from exc
     record['state'] = 'rolling-back'
     write_record(path, record)
     for p in gate_paths():
         replace_file(p, GATE, record['files'][str(p)]['mode'])
     processes_idle()  # Catch an old CLI that entered before its gate; preserve RAM.
     for p in ordered(old):
-        replace_file(p, old[p], record['files'][str(p)]['mode'])
+        if p == gate_paths()[1]:
+            sync_source_directories(old)
+        if core.trusted_bytes(p) != old[p]:
+            replace_file(p, old[p], record['files'][str(p)]['mode'])
     need(all(core.trusted_bytes(p) == b and stat.S_IMODE(p.lstat().st_mode) == record['files'][str(p)]['mode']
              for p, b in old.items()), 'Restored sources did not verify.')
     need(auto_state() == record['auto'], 'Automatic inclusion changed during rollback.')
@@ -364,6 +383,15 @@ def ordered(data):
     return [p for p in data if p not in last] + [p for p in last if p in data]
 
 
+def sync_source_directories(data):
+    # Matching files may survive an interrupted rename whose directory sync
+    # did not finish. Persist dependencies before reopening the first gate.
+    directories = {p.parent for p in data}
+    directories.update(directory.parent for directory in tuple(directories))
+    for directory in sorted(directories):
+        core.fsync_dir(directory)
+
+
 def apply(path=None):
     need(os.geteuid() == 0, 'Run with sudo in the intended dom0.')
     with core.acquired_locks():
@@ -374,6 +402,9 @@ def apply(path=None):
             print('CODE_ALREADY_CURRENT; no sources changed.')
             return
         need(not active, 'An earlier update is still active; use its rollback before starting another.')
+        writes = [p for p in new if p in gate_paths() or old[p] != new[p]]
+        for p in writes:
+            core.staging_directory(p)
         core.trusted_parents(BACKUP_ROOT / 'placeholder')
         if not BACKUP_ROOT.exists():
             BACKUP_ROOT.mkdir(mode=0o700)
@@ -404,6 +435,8 @@ def apply(path=None):
                 replace_file(p, GATE, modes[p])
             idle()  # All new CLI/build entrants now meet a gate.
             for p in ordered(new):
+                if p == gate_paths()[1]:
+                    sync_source_directories(new)
                 if core.trusted_bytes(p) != new[p]:
                     replace_file(p, new[p], modes[p])
             need(all(core.trusted_bytes(p) == b and stat.S_IMODE(p.lstat().st_mode) == modes[p]

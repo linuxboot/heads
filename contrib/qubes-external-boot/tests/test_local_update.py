@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import tempfile
 from types import SimpleNamespace
@@ -68,6 +69,12 @@ class LocalUpdateTests(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(M.core.os, 'fstat', side_effect=root_owned))
         self.stack.enter_context(mock.patch.object(M.core, 'query', side_effect=self.query))
         self.stack.enter_context(mock.patch.object(M, 'require_private', side_effect=self.private_inert))
+        # Model the supported host independently of the machine running tests.
+        # Every filesystem probe except this external SELinux marker stays real.
+        original_exists = Path.exists
+        def exists(path):
+            return False if str(path) == '/sys/fs/selinux/enforce' else original_exists(path)
+        self.stack.enter_context(mock.patch.object(Path, 'exists', exists))
         self.exitrd = {name: '# fixed inert ' + name + '\n' for name in
                        ('payload-builder.py', 'candidate-verify.py', 'header-verify.sh', 'stage-exitrd.sh', 'module-setup.sh')}
         self.stack.enter_context(mock.patch.object(M.core, 'FILES', self.exitrd))
@@ -201,13 +208,57 @@ class LocalUpdateTests(unittest.TestCase):
         self.proc_entry(55554, 0, [b'/usr/bin/cat', b'/root/v56-maint-r6.py'], comm='cat')
         M.idle()
 
+    def test_non_utf8_comm_does_not_block_unrelated_process(self):
+        process = self.proc_entry(55559, 0, [b'/usr/bin/sleep', b'1'], comm='sleep')
+        (process / 'comm').write_bytes(b'worker-\xff\n')
+        M.idle()
+
+    def test_non_utf8_comm_does_not_hide_busy_command(self):
+        process = self.proc_entry(55559, 0, [b'/usr/bin/python3', b'/usr/bin/dnf'])
+        (process / 'comm').write_bytes(b'worker-\xff\n')
+        with self.assertRaisesRegex(M.core.IntegrationError, 'active'):
+            M.idle()
+
+    def test_non_utf8_ancestor_name_preserves_process_identity(self):
+        self.proc_entry(os.getpid(), 55560, [b'python3', b'-I', b'/root/v56-maint-r6.py'])
+        process = self.proc_entry(55560, 0, [b'bash'], comm='bash', start='456')
+        (process / 'stat').write_bytes(b'55560 (shell-\xff) R 0 ' + b'0 ' * 17 + b'456\n')
+        self.assertEqual(M.process_identity(55560), (0, '456'))
+        M.idle()
+
+    def test_malformed_process_identity_is_still_refused(self):
+        process = self.proc_entry(55560, 0, [b'bash'], comm='bash')
+        for fields in (b'R 0', b'R invalid ' + b'0 ' * 17 + b'456',
+                       b'R 0 ' + b'0 ' * 17 + b'invalid'):
+            with self.subTest(fields=fields):
+                (process / 'stat').write_bytes(b'55560 (shell) ' + fields + b'\n')
+                with self.assertRaises(M.core.IntegrationError):
+                    M.process_identity(55560)
+
+    def test_trial_installer_profiles_upgrade_and_rollback_exactly(self):
+        for profile in ('original-v56', 'reviewed-public'):
+            with self.subTest(profile=profile):
+                self.install_fixture(profile)
+                for path in M.core.targets():
+                    path.unlink()
+                M.core.install()
+                before = self.snapshot()
+                self.assertEqual(M.core.component_state(), 'installed-trial')
+                self.assertEqual(M.check()['state'], 'upgrade-available')
+                backup = M.BACKUP_ROOT / profile
+                M.apply(backup)
+                self.assertEqual(M.check()['state'], 'current')
+                M.rollback(backup)
+                self.assertEqual(before, self.snapshot())
+                self.assertEqual(M.core.component_state(), 'installed-trial')
+
     def test_mixed_nine_file_profiles_refused_before_backup(self):
         for profile, fixed in [('original-v56', True), ('reviewed-public', True), ('reviewed-r6', False)]:
             with self.subTest(profile=profile):
                 self.install_fixture(profile)
                 if fixed:
-                    for p, b in M.core.targets().items():
-                        p.write_bytes(b)
+                    p, b = next(iter(M.core.targets().items()))
+                    p.write_bytes(b)  # A partial old/new exitrd inventory is unknown.
                 before = self.snapshot()
                 with self.assertRaises(M.core.IntegrationError):
                     M.apply(self.backup)
@@ -218,8 +269,8 @@ class LocalUpdateTests(unittest.TestCase):
         M.apply(self.backup)
         manifest = self.backup / 'manifest.json'
         record = json.loads(manifest.read_bytes())
-        for p, b in M.core.targets().items():
-            record['files'][str(p)]['old'] = base64.b64encode(b).decode()
+        p, b = next(iter(M.core.targets().items()))
+        record['files'][str(p)]['old'] = base64.b64encode(b).decode()
         manifest.write_text(json.dumps(record))
         before = self.snapshot()
         with self.assertRaises(M.core.IntegrationError):
@@ -388,6 +439,16 @@ class LocalUpdateTests(unittest.TestCase):
         self.assertFalse(any(p.exists() for p in M.core.LOCK_PATHS))
         self.assertEqual(before, {p: (p.stat().st_ino, p.read_bytes()) for p in self.snapshot()})
 
+    def test_enabled_selinux_is_still_refused_before_backup(self):
+        original_exists = Path.exists
+        def exists(path):
+            return True if str(path) == '/sys/fs/selinux/enforce' else original_exists(path)
+        before = self.snapshot()
+        with mock.patch.object(Path, 'exists', exists), self.assertRaisesRegex(M.core.IntegrationError, 'SELinux'):
+            M.apply(self.backup)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse(self.backup.exists())
+
     def test_unknown_or_mixed_files_refused_without_backup_or_changes(self):
         self.ds['datashur-maint'].write_bytes(b'unknown source')
         before = self.snapshot()
@@ -462,6 +523,200 @@ class LocalUpdateTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), M.GATE)
         M.rollback(self.backup)
         self.assertEqual(before, self.snapshot())
+
+    def assert_sigkill_staging_recovery(self, directory):
+        neighbor = self.root / '.v56-r6-owner-file'
+        neighbor.write_bytes(b'Unrelated owner file: preserve this exact object.\n')
+        unrelated = (neighbor.stat().st_ino, neighbor.read_bytes())
+        before = self.snapshot()
+        child = os.fork()
+        if child == 0:
+            real_replace = M.os.replace
+            def kill_before_publication(source, destination):
+                if destination.parent == directory:
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return real_replace(source, destination)
+            try:
+                # The fixture's /proc contains the parent PID only. All
+                # source writes, locks, fsyncs and the kill remain real.
+                with mock.patch.object(M, 'processes_idle'), mock.patch.object(
+                        M.os, 'replace', side_effect=kill_before_publication):
+                    M.apply(self.backup)
+            finally:
+                os._exit(99)
+        _, status = os.waitpid(child, 0)
+        self.assertTrue(os.WIFSIGNALED(status))
+        self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+        M.rollback(self.backup)
+        self.assertEqual(before, self.snapshot())
+        retry = M.BACKUP_ROOT / 'retry'
+        M.apply(retry)
+        self.assertEqual(M.core.component_state(), 'installed-trial')
+        for component_directory in (M.core.LIB, M.core.MOD):
+            self.assertEqual(set(component_directory.iterdir()),
+                             {p for p in M.core.targets() if p.parent == component_directory})
+        self.assertEqual((neighbor.stat().st_ino, neighbor.read_bytes()), unrelated)
+        M.rollback(retry)
+        self.assertEqual(before, self.snapshot())
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'Requires POSIX fork and SIGKILL')
+    def test_sigkill_library_staging_preserves_inventory_and_unrelated_files(self):
+        self.assert_sigkill_staging_recovery(M.core.LIB)
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'Requires POSIX fork and SIGKILL')
+    def test_sigkill_module_staging_preserves_inventory_and_unrelated_files(self):
+        self.assert_sigkill_staging_recovery(M.core.MOD)
+
+    def test_apply_staging_preflight_precedes_every_source_write(self):
+        def unavailable(path):
+            if path == M.core.LIB / 'payload-builder.py':
+                raise M.core.IntegrationError('Staging crosses a mount boundary.')
+            return path.parent
+        before = {p: (p.stat().st_ino, value) for p, value in self.snapshot().items()}
+        with mock.patch.object(M.core, 'staging_directory', side_effect=unavailable, create=True):
+            with self.assertRaisesRegex(M.core.IntegrationError, 'mount boundary'):
+                M.apply(self.backup)
+        self.assertEqual(before, {p: (p.stat().st_ino, value) for p, value in self.snapshot().items()})
+
+    @contextlib.contextmanager
+    def separate_library_mount(self):
+        real_read_text = Path.read_text
+        def fdinfo(path, *args, **kwargs):
+            text = real_read_text(path, *args, **kwargs)
+            if path.parent == Path('/proc/self/fdinfo'):
+                target = Path(os.readlink('/proc/self/fd/' + path.name))
+                if target == M.core.LIB:
+                    text = '\n'.join('mnt_id:\t999999999' if line.startswith('mnt_id:') else line
+                                     for line in text.splitlines())
+            return text
+        with mock.patch.object(Path, 'read_text', fdinfo):
+            yield
+
+    def installed_trial_sources(self):
+        self.install_fixture('reviewed-public')
+        for path, data in M.core.targets().items():
+            path.write_bytes(data)
+
+    def test_unchanged_fixed_library_on_another_mount_can_update_and_rollback(self):
+        self.installed_trial_sources()
+        before = self.snapshot()
+        library_inodes = {p: p.stat().st_ino for p in M.core.LIB.iterdir()}
+        with self.separate_library_mount():
+            try:
+                M.apply(self.backup)
+                self.assertEqual(M.check()['state'], 'current')
+                M.rollback(self.backup)
+            except M.core.IntegrationError as exc:
+                self.fail(f'Unchanged fixed library must not prevent migration or recovery: {exc}')
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(library_inodes, {p: p.stat().st_ino for p in M.core.LIB.iterdir()})
+        self.assertEqual(json.loads((self.backup / 'manifest.json').read_bytes())['state'], 'rolled-back')
+
+    def test_failure_after_gates_restores_with_unchanged_library_on_another_mount(self):
+        self.installed_trial_sources()
+        before = self.snapshot()
+        real = M.replace_file
+        failed = False
+        def fail_once(path, data, mode):
+            nonlocal failed
+            if path == self.ds['common.sh'] and not failed:
+                failed = True
+                raise OSError('inert publication failure after gates')
+            return real(path, data, mode)
+        with self.separate_library_mount(), mock.patch.object(M, 'replace_file', side_effect=fail_once):
+            try:
+                with self.assertRaisesRegex(OSError, 'publication failure after gates'):
+                    M.apply(self.backup)
+            except M.core.IntegrationError as exc:
+                self.fail(f'Unchanged library must not prevent recovery from the injected failure: {exc}')
+        self.assertTrue(failed)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(json.loads((self.backup / 'manifest.json').read_bytes())['state'], 'rolled-back')
+
+    def test_legacy_rollback_mount_failure_preserves_gates_and_record_with_recovery_advice(self):
+        M.apply(self.backup)
+        record = json.loads((self.backup / 'manifest.json').read_bytes())
+        record['state'] = 'applying'
+        M.write_record(self.backup, record)
+        for path in M.gate_paths():
+            path.write_bytes(M.GATE)
+        before = self.snapshot()
+        manifest = (self.backup / 'manifest.json').read_bytes()
+        with self.separate_library_mount():
+            with self.assertRaisesRegex(M.core.IntegrationError, 'saved older updater') as raised:
+                M.rollback(self.backup)
+        self.assertIn('rollback ' + str(self.backup), str(raised.exception))
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(manifest, (self.backup / 'manifest.json').read_bytes())
+
+    def test_unchanged_library_with_changed_mode_is_not_silently_skipped_by_rollback(self):
+        self.installed_trial_sources()
+        M.apply(self.backup)
+        path = M.core.LIB / 'payload-builder.py'
+        path.chmod(0o600)
+        before = self.snapshot()
+        manifest = (self.backup / 'manifest.json').read_bytes()
+        with self.assertRaisesRegex(M.core.IntegrationError, 'Permissions changed'):
+            M.rollback(self.backup)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(manifest, (self.backup / 'manifest.json').read_bytes())
+
+    @contextlib.contextmanager
+    def assert_dependencies_synced_before_gates_reopen(self):
+        synced = set()
+        real_fsync, real_replace = os.fsync, M.replace_file
+        def fsync(fd):
+            real_fsync(fd)
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                synced.add(Path(os.readlink(f'/proc/self/fd/{fd}')))
+        def replace(path, data, mode):
+            if path in M.gate_paths() and data != M.GATE:
+                self.assertLessEqual({M.core.LIB, M.core.LIB.parent}, synced,
+                                     'retained dependencies must be durable before reopening entrypoints')
+            return real_replace(path, data, mode)
+        with mock.patch.object(M.os, 'fsync', side_effect=fsync), \
+                mock.patch.object(M, 'replace_file', side_effect=replace):
+            yield
+
+    def test_apply_syncs_retained_library_before_reopening_gates(self):
+        self.installed_trial_sources()
+        with self.assert_dependencies_synced_before_gates_reopen():
+            M.apply(self.backup)
+        self.assertEqual(M.check()['state'], 'current')
+
+    def test_rollback_retry_syncs_retained_library_before_reopening_gates(self):
+        before = self.snapshot()
+        M.apply(self.backup)
+        # The manifest sorts pathname keys; this is the last library basename.
+        last_library = M.core.LIB / 'payload-builder.py'
+        real_sync = M.core.fsync_publication
+        def interrupt_after_rename(path, staging):
+            if path == last_library:
+                raise KeyboardInterrupt
+            return real_sync(path, staging)
+        with mock.patch.object(M.core, 'fsync_publication', side_effect=interrupt_after_rename):
+            with self.assertRaises(KeyboardInterrupt):
+                M.rollback(self.backup)
+        for path in M.core.LIB.iterdir():
+            self.assertEqual(path.read_bytes(), before[path][0])
+        for path in M.gate_paths():
+            self.assertEqual(path.read_bytes(), M.GATE)
+        with self.assert_dependencies_synced_before_gates_reopen():
+            M.rollback(self.backup)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(json.loads((self.backup / 'manifest.json').read_bytes())['state'], 'rolled-back')
+
+    def test_rollback_staging_preflight_precedes_every_source_write(self):
+        M.apply(self.backup)
+        def unavailable(path):
+            if path == M.core.LIB / 'payload-builder.py':
+                raise M.core.IntegrationError('Staging crosses a mount boundary.')
+            return path.parent
+        before = {p: (p.stat().st_ino, value) for p, value in self.snapshot().items()}
+        with mock.patch.object(M.core, 'staging_directory', side_effect=unavailable, create=True):
+            with self.assertRaisesRegex(M.core.IntegrationError, 'mount boundary'):
+                M.rollback(self.backup)
+        self.assertEqual(before, {p: (p.stat().st_ino, value) for p, value in self.snapshot().items()})
 
     def test_rollback_refuses_later_change_before_any_write(self):
         M.apply(self.backup)
@@ -617,6 +872,8 @@ class StandaloneDeliveryTests(unittest.TestCase):
         builder = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(builder)
         source = builder.build()
+        self.assertEqual(source.encode('utf-8'), (BASE / 'v56-maint-r6.py').read_bytes(),
+                         'Checked-in standalone delivery is stale; run make-local-delivery.py')
         namespace = {'__name__': 'standalone_inert_import', '__file__': '/nonexistent/v56-maint-r6.py'}
         exec(compile(source, namespace['__file__'], 'exec'), namespace)
         self.assertEqual(namespace['core'].FILES,

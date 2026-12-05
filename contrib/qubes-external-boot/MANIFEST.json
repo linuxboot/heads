@@ -5,8 +5,8 @@
   "files": [
     {
       "path": "README.md",
-      "bytes": 6097,
-      "sha256": "59e202c22a41f314ebb4fe61b4e8b25d1b13a6818ef4b229e27eb71e204c9810"
+      "bytes": 8436,
+      "sha256": "44037f4e68745d2d2d5330f151dd81a23bb84ca1fdcbc879d2ccc5c71b8f1379"
     },
     {
       "path": "baseline-profiles.json",
@@ -90,18 +90,18 @@
     },
     {
       "path": "exitrd-r6.py",
-      "bytes": 89668,
-      "sha256": "0304109e7c217fec3bf1462461a2d5b7f1a58f709abef5f96401c0a887802a19"
+      "bytes": 97461,
+      "sha256": "1653a747f0f1d6046e7c7d971daf00f121937497647e44715310d55cbe76e78b"
     },
     {
       "path": "integrate.py",
-      "bytes": 22803,
-      "sha256": "bcde620cd15ec60123ca3731cdfac0aed74c6e932f6da05b6ba28ed1773c6c9c"
+      "bytes": 30596,
+      "sha256": "f91cbef372d239064a3246dce1d96c5ec324dd31f46abaec0b4bc973e612da88"
     },
     {
       "path": "local-update.py",
-      "bytes": 20022,
-      "sha256": "7abe7dcf913749aed7634d3dd5cf7603cf0069d62ef1d2dfa9fc217f32be69d6"
+      "bytes": 21734,
+      "sha256": "80c51a517d99dfbb6d79856c328fcdc67b6fd518d83b48f1f0197d575fb8b6dc"
     },
     {
       "path": "make-delivery.py",
@@ -124,14 +124,19 @@
       "sha256": "bbab6e279a258c537029abec6e5868309e2ca40567968c041b4027f4212aff62"
     },
     {
+      "path": "tests/test_guarded_cleanup.py",
+      "bytes": 7545,
+      "sha256": "aae7ab42649fb72d02bbe466a5327dd5acd7a769dc214f7da80993488942efee"
+    },
+    {
       "path": "tests/test_integration.py",
-      "bytes": 19135,
-      "sha256": "dff9f38aa9dbb5675a1a74f62f7dca4d597d00ef6671374fa0ca1e0a683b61f5"
+      "bytes": 21212,
+      "sha256": "e66ba98031c8712220d6a6972f4bb9d4617fd349e1fbf9f3781a097a31f618ef"
     },
     {
       "path": "tests/test_local_update.py",
-      "bytes": 30398,
-      "sha256": "0f86bdc2d2fe97222e53cc05e374bbf8cf1364bf24eb810aa771acae794b1625"
+      "bytes": 43900,
+      "sha256": "6c0de381c9bd5eda8dbc89bebb06cfcd2d2107fa050fd506d8cf35f5e29f92d3"
     },
     {
       "path": "tests/test_profiles.py",
@@ -139,9 +144,19 @@
       "sha256": "9038a336975e2bc5983f97511c60a7dd965ef07454973e3b9263326047c03ce6"
     },
     {
+      "path": "tests/test_publication.py",
+      "bytes": 12039,
+      "sha256": "12e8000d93b4ed61b6aaa4fd65d992ad37b9cb60ed76387ebf7aa90ab00d14d1"
+    },
+    {
+      "path": "tests/test_query_cleanup.py",
+      "bytes": 24663,
+      "sha256": "913e2ab7ce6931eb1d46158121e5a0faf3f1de3e812bb5f920cbc6073ee71267"
+    },
+    {
       "path": "v56-maint-r6.py",
-      "bytes": 126658,
-      "sha256": "07ccd65e63886d7027836d8262a52d332729ce47a923e52c289f63bcc8e344a8"
+      "bytes": 136334,
+      "sha256": "85e9ec47ff561b352c7762fe112263000ecc94c90f8ac5ef4b984f60805bbbb4"
     }
   ]
 }

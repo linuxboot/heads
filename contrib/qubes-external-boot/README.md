@@ -14,10 +14,19 @@ teardown stage before poweroff. These tests used the existing Dasharo Heads
 0.9.1 firmware; the proposed Heads USB-storage firmware patch still needs its
 own hardware boot and TPM-unseal test.
 
-The final security pass also covers a handled signal arriving while the trial
-builder starts its child process: cleanup retains the process handle and stops
-the child before the operation unwinds. Validation assumes trusted dom0 build
-tools and sources. It checks payload structure, dependencies, selected source
+The follow-up installer corrections accept the complete trial-produced profiles,
+tolerate non-UTF-8 task names and keep interrupted source staging outside the
+component directories. Publication uses Linux `renameat2(RENAME_NOREPLACE)`;
+staging and destination must share the same mount. These installer changes have
+synthetic migration and abrupt-process-termination tests. The four maintenance
+files and five installed exitrd components remain byte-identical to the tested
+R6 version, so this does not require rebuilding an image on an existing R6 host.
+
+In `query()`, cleanup retains the process handle if a handled signal arrives
+during startup. Repeated handled interrupts are deferred during bounded cleanup,
+and the process-group leader is not reaped until the final group signal has been
+sent. Validation assumes trusted dom0 build tools and sources. It checks payload
+structure, dependencies, selected source
 bytes and excluded paths; it does not authenticate arbitrary root-supplied
 payload code or prove that renamed data contains no secret.
 
@@ -34,11 +43,35 @@ The printed recovery command assumes that `v56-maint-r6.py` is in the current
 user's home directory. If it is stored elsewhere, use its actual path in that
 command.
 
+Before replacing an earlier standalone updater, preserve an unmodified copy of
+that exact file under a separate name and run its `check` command. If it reports
+an interrupted migration, use that same older updater and the recorded backup
+path to finish `rollback` before replacing the updater or starting another build.
+Keep the saved updater while its backup may still be needed.
+
+This revision stages component replacements outside the component directories.
+An unchanged fixed library on a separate mount can be retained during an update
+and its rollback. A legacy backup that requires changing files inside a component
+directory mounted separately from its parent cannot use this staging layout.
+The new rollback stops before changing sources or the backup record and directs
+recovery to the saved older updater, which staged inside each target directory.
+For such a legacy backup, use the actual saved executable and recorded backup
+paths in this command:
+
+```sh
+sudo python3 -I /path/to/saved-older-v56-maint-r6.py rollback /var/lib/v56-maint-r6/RECORDED-BACKUP
+```
+
+Before switching updater versions, confirm `CODE_ROLLBACK_VERIFIED`, or
+`CODE_ALREADY_ROLLED_BACK` after rerunning the rollback command if its output was
+lost. The latter confirms that the saved original bytes and permissions still
+match. Do not remove gates or edit the manifest to bypass an interrupted migration.
+
 The updater preserves the four UUID assignments and the existing automatic
 exitrd configuration. It temporarily blocks the maintenance CLI first and both
 dracut module entrypoints while files are replaced, then publishes the complete
 corrected module entrypoints and restores the CLI last.
-A failed operation can be recovered from the durable backup. An interrupted
+A failed operation can be recovered from the durable backup with a compatible updater. An interrupted
 update must be recovered before another build. Recovery preserves any retained
 maintenance RAM workspace; it requires the related processes to be idle. Normal kernel updates, direct
 dracut invocations and older maintenance commands must remain idle.
@@ -83,6 +116,11 @@ different files. If automatic inclusion is already enabled, only a complete,
 identical installation is accepted and no components are rewritten. With no
 automatic inclusion configuration present, the original staged-installation
 behavior is retained. The trial installer does not create the automatic inclusion configuration.
+
+An interrupted operation may leave an inert staging file in the parent directory,
+outside the exact component inventory. No wildcard cleanup is performed. This
+prevents new staging leftovers from blocking retry; it does not automatically
+remove files left inside component directories by older interrupted installers.
 
 Mutating operations acquire both the maintenance lock and the earlier exitrd
 installer lock. Run the installer while normal kernel updates and direct dracut

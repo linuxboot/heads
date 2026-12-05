@@ -141,43 +141,60 @@ class IntegrationTests(unittest.TestCase):
     def test_query_interrupt_allows_verifier_to_reap_separate_session_child(self):
         self.run_interrupted_verifier(KeyboardInterrupt)
 
+    def wait_for_child_ready(self, process, marker, timeout=5):
+        deadline = time.monotonic() + timeout
+        while not marker.exists():
+            self.assertIsNone(os.waitid(os.P_PID, process.pid,
+                                        os.WEXITED | os.WNOWAIT | os.WNOHANG),
+                              'inert process exited before reporting readiness')
+            if time.monotonic() >= deadline:
+                self.fail('inert child readiness timed out before cancellation was tested')
+            time.sleep(.01)
+        # Children publish the complete PID with rename, never a partial write.
+        return int(marker.read_text())
+
     def run_interrupted_verifier(self, exception):
         marker = self.root / 'child.pid'
         verifier = self.root / 'inert-verifier.py'
         # Exercise the actual verifier signal handler and bounded child reader.
-        child_code = 'import os,time; from pathlib import Path; Path(' + repr(str(marker)) + ').write_text(str(os.getpid())); time.sleep(20)'
+        # Startup deliberately takes longer than the later .6 s capture timeout.
+        # The separate readiness wait finishes before that timeout starts.
+        child_code = ('import os,time; from pathlib import Path; time.sleep(.8); '
+                      'marker=Path(' + repr(str(marker)) + '); '
+                      'temporary=marker.with_suffix(".tmp"); '
+                      'temporary.write_text(str(os.getpid())); temporary.replace(marker); time.sleep(20)')
         verifier.write_text(
             'import importlib.util,sys\n'
             's=importlib.util.spec_from_file_location("v", ' + repr(str(BASE / 'exitrd/candidate-verify.py')) + ')\n'
             'v=importlib.util.module_from_spec(s); s.loader.exec_module(v)\n'
             'v.verify_candidate=lambda *a: v.bounded_command([sys.executable,"-c",' + repr(child_code) + '],64)\n'
             'sys.exit(v.main(["--image","inert","--kernel","inert"]))\n')
-        real_popen = subprocess.Popen
-        def spawn(*args, **kwargs):
-            process = real_popen(*args, **kwargs)
-            if exception is KeyboardInterrupt:
-                def interrupt(*args, **kwargs):
-                    deadline = time.monotonic() + 2
-                    while not marker.exists() and time.monotonic() < deadline:
-                        time.sleep(.01)
+        real_output = M.query_output
+        def read_output(process, timeout, **kwargs):
+            nonlocal child_pid, child_handle
+            if not kwargs.get('stop_at_exit'):
+                # Test cancellation of a ready reader, independently of startup.
+                # query already owns the process handle if readiness fails.
+                child_pid = self.wait_for_child_ready(process, marker)
+                child_handle = os.pidfd_open(child_pid)
+                if exception is KeyboardInterrupt:
                     raise KeyboardInterrupt
-                process.communicate = interrupt
-            return process
-        child_pid = None
+            return real_output(process, timeout, **kwargs)
+        child_pid = child_handle = None
         try:
-            with mock.patch.object(M.subprocess, 'Popen', side_effect=spawn), self.assertRaises(exception):
+            with mock.patch.object(M, 'query_output', side_effect=read_output), self.assertRaises(exception):
                 M.query([sys.executable, str(verifier)], timeout=.6)
-            self.assertTrue(marker.exists(), 'inert child must start before the timeout')
-            child_pid = int(marker.read_text())
+            self.assertIsNotNone(child_pid, 'cancellation must follow child readiness')
             state = Path('/proc') / str(child_pid) / 'stat'
             self.assertFalse(state.exists(), 'verifier child was not reaped after the outer timeout')
         finally:
-            if marker.exists():
-                child_pid = int(marker.read_text())
+            if child_handle is not None:
                 try:
-                    os.kill(child_pid, signal.SIGKILL)
+                    signal.pidfd_send_signal(child_handle, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                finally:
+                    os.close(child_handle)
 
     def test_query_signal_at_spawn_handoff_reaps_the_child(self):
         # Trace the real Popen constructor's return, before its caller receives
@@ -231,7 +248,15 @@ class IntegrationTests(unittest.TestCase):
 
     def test_query_force_kills_unresponsive_process_with_bounded_waits(self):
         real_popen = subprocess.Popen
+        real_output = M.query_output
         started, timeouts = [], []
+        marker = self.root / 'unresponsive.pid'
+        def read_output(process, timeout, **kwargs):
+            if not kwargs.get('stop_at_exit'):
+                self.wait_for_child_ready(process, marker)
+            else:
+                timeout = min(timeout, .1)
+            return real_output(process, timeout, **kwargs)
         def spawn(*args, **kwargs):
             process = real_popen(*args, **kwargs)
             started.append(process)
@@ -241,8 +266,15 @@ class IntegrationTests(unittest.TestCase):
                 return real_wait(timeout=min(timeout, .1) if timeout is not None else None)
             process.wait = short_wait
             return process
-        script = 'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(20)'
-        with mock.patch.object(M.subprocess, 'Popen', side_effect=spawn):
+        # Startup takes longer than the later .3 s capture timeout. That timeout
+        # starts after readiness, which is announced only after SIG_IGN is set.
+        script = ('import os,signal,time; from pathlib import Path; time.sleep(.5); '
+                  'signal.signal(signal.SIGTERM,signal.SIG_IGN); '
+                  'marker=Path(' + repr(str(marker)) + '); '
+                  'temporary=marker.with_suffix(".tmp"); '
+                  'temporary.write_text(str(os.getpid())); temporary.replace(marker); time.sleep(20)')
+        with mock.patch.object(M.subprocess, 'Popen', side_effect=spawn), \
+                mock.patch.object(M, 'query_output', side_effect=read_output):
             with self.assertRaises(subprocess.TimeoutExpired):
                 M.query([sys.executable, '-c', script], timeout=.3)
         self.assertEqual(started[0].poll(), -signal.SIGKILL)
@@ -301,8 +333,10 @@ class IntegrationTests(unittest.TestCase):
 
     def test_builder_timeout_kills_descendants_and_keeps_log_in_ram(self):
         proc = mock.Mock(pid=1234)
-        proc.wait.side_effect = [subprocess.TimeoutExpired('inert',600),0]
-        with mock.patch.object(M.subprocess,'Popen',return_value=proc), mock.patch.object(M.os,'killpg') as kill:
+        proc.wait.return_value = 0
+        with mock.patch.object(M.subprocess,'Popen',return_value=proc), \
+                mock.patch.object(M, 'wait_for_exit', side_effect=subprocess.TimeoutExpired('inert',600)), \
+                mock.patch.object(M.os,'killpg') as kill:
             with self.assertRaises(subprocess.TimeoutExpired):
                 M.guarded(['inert'],self.ram/'build.log')
             kill.assert_called_once_with(1234,M.signal.SIGKILL)

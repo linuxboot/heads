@@ -6,6 +6,7 @@ Release generation embeds reviewed sources and complete known baseline profiles.
 The check action reads state only; existing components are never upgraded in place.
 """
 from contextlib import contextmanager
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -13,11 +14,13 @@ import os
 from pathlib import Path
 import re
 import resource
+import selectors
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 FILES = {}  # populated by make-delivery.py
@@ -88,26 +91,31 @@ def targets():
 
 @contextmanager
 def deferred_spawn_signals():
-    """Keep handled signals pending until the caller owns the child handle.
+    """Queue handled signals until explicitly dispatched or the scope ends.
 
     These CLI programs spawn on the main thread. Temporary Python handlers do
     not block signals in the child: exec resets caught handlers to defaults.
     Ignored/default dispositions are left unchanged, and no preexec_fn is used.
+    query dispatches at safe read boundaries, keeping cleanup uninterrupted.
     """
     saved, pending = {}, []
     def defer(signum, frame):
         pending.append((signum, frame))
+    def dispatch_pending():
+        while pending:
+            signum, frame = pending.pop(0)
+            saved[signum](signum, frame)
     try:
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             handler = signal.getsignal(signum)
             if callable(handler):
                 saved[signum] = handler
                 signal.signal(signum, defer)
-        yield
+        yield dispatch_pending
     finally:
-        # Spawn has finished. Block only while restoring every handler so an
-        # arriving signal cannot interrupt restoration halfway through. This
-        # mask is never active during Popen and is not inherited by its child.
+        # Child acquisition or cleanup has finished. Block only while restoring
+        # every handler so a signal cannot interrupt restoration halfway through.
+        # This mask is never active during Popen or inherited by its child.
         previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, saved)
         try:
             for signum, handler in saved.items():
@@ -118,44 +126,118 @@ def deferred_spawn_signals():
             saved[signum](signum, frame)
 
 
+def wait_for_exit(process, timeout, check_signals=None):
+    """Wait within a deadline without allocating descriptors or reaping."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if check_signals is not None:
+            check_signals()
+        exited = os.waitid(os.P_PID, process.pid,
+                           os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        if exited is not None:
+            return exited
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(remaining, .05))
+
+
+def query_output(process, timeout, *, stop_at_exit=False, check_signals=None):
+    """Drain both pipes without reaping the process-group leader.
+
+    communicate()/wait()/poll() can release the PID, including when handling
+    KeyboardInterrupt. WNOWAIT keeps it reserved until query sends its final
+    group signal. During cleanup, leader exit is enough: remaining group
+    members need not close their pipes before the final SIGKILL.
+    """
+    deadline = time.monotonic() + timeout
+    output = {process.stdout: [], process.stderr: []}
+    with selectors.DefaultSelector() as selector:
+        for stream in output:
+            if not stream.closed:
+                selector.register(stream, selectors.EVENT_READ)
+        while True:
+            if check_signals is not None:
+                check_signals()
+            exited = os.waitid(os.P_PID, process.pid,
+                               os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            if exited is not None and (stop_at_exit or not selector.get_map()):
+                return tuple(b''.join(output[stream]) for stream in output)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, timeout,
+                                                output=b''.join(output[process.stdout]),
+                                                stderr=b''.join(output[process.stderr]))
+            interval = min(remaining, .05)
+            if not selector.get_map():
+                time.sleep(interval)
+                continue
+            for key, _ in selector.select(interval):
+                data = os.read(key.fd, 32768)
+                if not data:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                elif not stop_at_exit:
+                    output[key.fileobj].append(data)
+
+
 def query(argv, timeout=30):
     # The verifier owns children in separate sessions. SIGTERM lets its signal
     # handler unwind and reap them before a bounded forced-termination fallback.
     process = None
     try:
-        try:
-            with deferred_spawn_signals():
+        # Install before acquiring the child, retaining the same handlers until
+        # after reaping it. Dispatch only during normal capture (at most .05 s
+        # between checks), never while entering or performing bounded cleanup.
+        with deferred_spawn_signals() as check_signals:
+            try:
                 process = subprocess.Popen(argv, env=SAFE_ENV, stdin=subprocess.DEVNULL,
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                            start_new_session=True)
-            output, _ = process.communicate(timeout=timeout)
-        except BaseException:
-            if process is None:
+                output, _ = query_output(process, timeout, check_signals=check_signals)
+                # Final dispatch establishes completion before releasing the
+                # leader PID; already queued cancellation still uses cleanup.
+                check_signals()
+            except BaseException:
+                if process is None:
+                    raise
+                try:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    cleanup_deadline = time.monotonic() + 10
+                    try:
+                        query_output(process, 10, stop_at_exit=True)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    except Exception:
+                        # Even descriptor exhaustion must leave the verifier
+                        # time to reap its separate-session children. Use the
+                        # same grace deadline and preserve the capture error.
+                        try:
+                            wait_for_exit(process, max(0, cleanup_deadline - time.monotonic()))
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                finally:
+                    # No wait/poll/communicate has reaped the leader yet, so
+                    # this numeric PGID cannot have been reused by a new group.
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                 raise
-            try:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    pass
-            finally:
-                # Also covers an interruption during the graceful wait, and
-                # remaining children in this process group after its exit.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-            raise
-        if process.returncode:
-            raise IntegrationError(f'Check failed: {argv[0]} (exit {process.returncode}).')
-        return output.decode().strip()
+            # After successful capture no group signals are needed. Keep this
+            # reap outside the cancellation handler: a wait failure must never
+            # signal a process-group number that has already been released.
+            process.wait(timeout=5)
+            if process.returncode:
+                raise IntegrationError(f'Check failed: {argv[0]} (exit {process.returncode}).')
+            return output.decode().strip()
     finally:
         if process is not None:
             process.stdout.close()
@@ -289,21 +371,63 @@ def fsync_dir(directory):
         os.close(fd)
 
 
+def staging_directory(path):
+    """Keep unfinished sources outside directories with exact inventories."""
+    directory = path.parent.parent if path.parent in (LIB, MOD) else path.parent
+    trusted_parents(directory / 'placeholder')
+    if directory != path.parent:
+        mounts = []
+        for parent in (directory, path.parent):
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fields = Path(f'/proc/self/fdinfo/{fd}').read_text(encoding='ascii').splitlines()
+                ids = [line.split()[1] for line in fields if line.startswith('mnt_id:')]
+                if len(ids) != 1 or not ids[0].isdigit():
+                    raise IntegrationError('Cannot confirm the source staging mount.')
+                mounts.append((os.fstat(fd).st_dev, ids[0]))
+            finally:
+                os.close(fd)
+        if mounts[0] != mounts[1]:
+            raise IntegrationError('Source staging must share the destination mount.')
+    return directory
+
+
+def fsync_publication(path, directory):
+    fsync_dir(path.parent)
+    if directory != path.parent:
+        fsync_dir(directory)
+
+
+def rename_no_replace(source, destination):
+    """Linux atomic publication; fail closed if no-replace is unsupported."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        rename = libc.renameat2
+    except AttributeError as exc:
+        raise IntegrationError('Atomic no-replace publication is unavailable.') from exc
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    # AT_FDCWD = -100; RENAME_NOREPLACE = 1. No overwrite-capable fallback.
+    if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
+
+
 def atomic_new(path, data, mode=0o644):
     """Publish complete bytes exclusively; never overwrite another pathname."""
     trusted_parents(path)
+    directory = staging_directory(path)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(prefix='.v56-exitrd-', dir=path.parent, delete=False) as out:
+        with tempfile.NamedTemporaryFile(prefix='.v56-exitrd-', dir=directory, delete=False) as out:
             temporary = Path(out.name)
             os.fchmod(out.fileno(), mode)
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.link(temporary, path, follow_symlinks=False)
-        temporary.unlink()
+        rename_no_replace(temporary, path)
         temporary = None
-        fsync_dir(path.parent)
+        fsync_publication(path, directory)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -347,21 +471,36 @@ def component_state():
 
 def install():
     state = component_state()
-    if state == 'installed-enabled':
-        print('EXITRD_ALREADY_INSTALLED_AND_ENABLED')
-        print('All components and the existing configuration match; no components changed.')
-        return
     expected = targets()
+    missing = {path: data for path, data in expected.items() if not path.exists()}
     # Complete preflight above precedes every write. Exact partial installs can
     # be resumed, but modified or unrelated files are never replaced.
     for directory in (LIB, MOD):
         if not directory.exists():
             directory.mkdir(mode=0o755)
             directory.chmod(0o755)
-    for path, data in expected.items():
-        if not path.exists():
-            atomic_new(path, data)
+    for path in missing:
+        staging_directory(path)  # Check every required mount before publication.
+    for path, data in missing.items():
+        if path == MOD / 'module-setup.sh':
+            # A retry may retain a dependency renamed before its directory was
+            # synced. Make those entries durable before exposing the module,
+            # including when LIB and MOD reside on independent filesystems.
+            for directory in (LIB, MOD):
+                fsync_dir(directory)
+                fsync_dir(directory.parent)
+        atomic_new(path, data)
     check_components()
+    # A prior process may have stopped after the last rename but before its
+    # directory syncs. Finish them even when every component already matches.
+    # Existing components need no rename or staging-mount compatibility check.
+    for directory in (LIB, MOD):
+        fsync_dir(directory)
+        fsync_dir(directory.parent)
+    if state == 'installed-enabled':
+        print('EXITRD_ALREADY_INSTALLED_AND_ENABLED')
+        print('All components and the existing configuration match; no components changed.')
+        return
     print('EXITRD_INSTALLED_FOR_TRIAL')
     print('No image rebuilt. Automatic inclusion has not been enabled.')
 
@@ -401,25 +540,35 @@ def guarded(argv, log):
     """Keep dracut diagnostics only in the existing protected maintenance RAM."""
     with log.open('xb') as stream:
         proc = None
-        try:
-            with deferred_spawn_signals():
+        # Keep handled signals queued throughout ownership and cleanup, just as
+        # query does. The log is a regular file, so no pipe capture is needed.
+        with deferred_spawn_signals() as check_signals:
+            try:
                 proc = subprocess.Popen(argv, env=SAFE_ENV, stdin=subprocess.DEVNULL,
                                         stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
-            result = proc.wait(timeout=600)
-            if result:
-                raise IntegrationError(f'Build/verification interrupted ({result}); details remain only in {log}.')
-        except BaseException:
-            if proc is None:
+                exited = wait_for_exit(proc, 600, check_signals=check_signals)
+                result = exited.si_status if exited.si_code == os.CLD_EXITED else -exited.si_status
+                if result:
+                    raise IntegrationError(f'Build/verification interrupted ({result}); details remain only in {log}.')
+                # Establish completion while the leader is still waitable:
+                # queued cancellation uses cleanup; later signals follow completion.
+                check_signals()
+            except BaseException:
+                if proc is None:
+                    raise
+                # WNOWAIT reserves the leader PID through this final signal,
+                # including a nonzero exit or an interruption of the wait.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
                 raise
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-            raise
+            # A successful reap must not enter a branch that signals the group.
+            proc.wait(timeout=5)
 
 
 def maintenance_guard(kernel):
