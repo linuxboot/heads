@@ -9,6 +9,14 @@ See also: [security-model.md](security-model.md), [ux-patterns.md](ux-patterns.m
 
 ---
 
+## HOTP secret and counter
+
+The HOTP secret is the same as the TOTP secret. It is stored in the TPM
+(see [security-model.md](security-model.md)).
+
+The HOTP counter is stored in the TPM or on /boot if there is no TPM
+(see [security-model.md](security-model.md) and [tpm.md](tpm.md)).
+
 ## NK3 `info` command output and exit codes
 
 `hotp_verification info` communicates over CCID (NK3) or HID (Pro/Storage/Librem

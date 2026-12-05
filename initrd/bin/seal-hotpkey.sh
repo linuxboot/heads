@@ -5,7 +5,6 @@
 . /etc/gui_functions.sh
 
 HOTP_SECRET="/tmp/secret/hotp.key"
-HOTP_COUNTER="/boot/kexec_hotp_counter"
 
 mount_boot() {
 	TRACE_FUNC
@@ -32,27 +31,11 @@ else
 	STATUS "Deriving HOTP secret from ROM hash"
 	secret_from_rom_hash >"$HOTP_SECRET" || DIE "Reading ROM failed"
 	STATUS_OK "HOTP secret derived from ROM hash"
+  mount_boot || exit 1
 fi
 
-# Store the HOTP counter in a /boot file instead of the TPM. TPM 1.2 allows
-# incrementing only one counter handle per boot; a different handle fails until
-# the next TPM_Startup clear, so the HOTP counter cannot share the boot with the
-# Heads rollback counter.
-# get current value of HOTP counter in TPM, create if absent
-mount_boot || exit 1
-
-#check_tpm_counter $HOTP_COUNTER hotp \
-#|| DIE "Unable to find/create TPM counter"
-#counter="$TPM_COUNTER"
-#
-#counter_value=$(read_tpm_counter $counter | cut -f2 -d ' ' | awk 'gsub("^000e","")')
-#if [ "$counter_value" == "" ]; then
-#  DIE "Unable to read HOTP counter"
-#fi
-
-#counter_value=$(printf "%d" 0x${counter_value})
-
-counter_value=1
+create_hotp_counter || DIE "Unable to create HOTP counter in TPM"
+hotp_counter_value=1
 
 # HOTP configuration requires USB token access.
 STATUS "Preparing USB security dongle access for HOTP configuration"
@@ -163,9 +146,10 @@ else
 		NOTE "Nitrokey 3 requires physical presence: touch the dongle when prompted"
 	fi
 	#TODO: silence the output of hotp_initialize once https://github.com/Nitrokey/nitrokey-hotp-verification/issues/41 is fixed
-	#hotp_initialize "$admin_pin" $HOTP_SECRET $counter_value "$DONGLE_BRAND" >/dev/null 2>&1
+	#hotp_initialize "$admin_pin" $HOTP_SECRET $hotp_counter_value "$DONGLE_BRAND" >/dev/null 2>&1
+	#There are more calls of hotp_initialize below
 	STATUS "Writing HOTP secret to $DONGLE_BRAND"
-	hotp_initialize "$admin_pin" $HOTP_SECRET $counter_value "$DONGLE_BRAND"
+	hotp_initialize "$admin_pin" $HOTP_SECRET $hotp_counter_value "$DONGLE_BRAND"
 	admin_pin_status="$?"
 	if [ "$admin_pin_status" -eq 0 ]; then
 		STATUS_OK "HOTP secret written to $DONGLE_BRAND"
@@ -215,7 +199,7 @@ if [ "$admin_pin_status" -ne 0 ]; then
 		else
 			INPUT "Wrong PIN - re-enter your $DONGLE_BRAND ${prompt_message} PIN (attempt $tries/$max_attempts):" -r -s admin_pin
 		fi
-		if hotp_initialize "$admin_pin" $HOTP_SECRET $counter_value "$DONGLE_BRAND"; then
+		if hotp_initialize "$admin_pin" $HOTP_SECRET $hotp_counter_value "$DONGLE_BRAND"; then
 			break
 		fi
 		if [ "$tries" -eq "$max_attempts" ]; then
@@ -247,20 +231,7 @@ fi
 shred -n 10 -z -u "$HOTP_SECRET" 2>/dev/null
 
 # Make sure our counter is incremented ahead of the next check
-#increment_tpm_counter $counter > /dev/null \
-#|| DIE "Unable to increment tpm counter"
-#increment_tpm_counter $counter > /dev/null \
-#|| DIE "Unable to increment tpm counter"
-
-mount -o remount,rw /boot
-
-counter_value=$(expr $counter_value + 1)
-echo $counter_value >$HOTP_COUNTER ||
-	DIE "Unable to create hotp counter file"
-
-#sha256sum /tmp/counter-$counter > $HOTP_COUNTER \
-#|| DIE "Unable to create hotp counter file"
-mount -o remount,ro /boot
+increment_hotp_counter "$hotp_counter_value" > /dev/null || DIE "Unable to increment hotp counter"
 
 STATUS_OK "$DONGLE_BRAND initialized successfully"
 

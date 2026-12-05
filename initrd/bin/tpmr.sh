@@ -478,20 +478,22 @@ tpm1_counter_increment() {
 
 tpm2_counter_create() {
 	TRACE_FUNC
-	local pass="" label=""
+	local pass="" label="" index=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		-pwdc) pass="$2"; shift 2 ;;
 		-la) label="$2"; shift 2 ;;
+		-ix) index="$2"; shift 2 ;;
 		*) break ;;
 		esac
 	done
-
-	local rand_index="1$(dd if=/dev/urandom bs=1 count=3 2>/dev/null | xxd -pc3)"
+	if [ -z "$index" ]; then
+    index="1$(dd if=/dev/urandom bs=1 count=3 2>/dev/null | xxd -pc3)"
+  fi
 	_tpm_auth_retry "counter_create" "stderr" "tpm2" "-P" \
-	tpm2 nvdefine -C o -s 8 -a "ownerread|authread|authwrite|nt=1" "0x$rand_index"
+	tpm2 nvdefine -C o -s 8 -a "ownerread|authread|authwrite|nt=1" "0x$index"
 	# On success, output the index for the caller.
-	echo "$rand_index: (valid after an increment)"
+	echo "$index: (valid after an increment)"
 }
 
 tpm2_startsession() {

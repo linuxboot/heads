@@ -5,7 +5,10 @@
 . /etc/functions.sh
 
 HOTP_SECRET="/tmp/secret/hotp.key"
-HOTP_COUNTER="/boot/kexec_hotp_counter"
+HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
+TPM_SIZE=312
+TPM1_NVRAM_SPACE=505a
+TPM2_HOTP_COUNTER_ID=11fe23d
 
 mount_boot_or_die() {
 	TRACE_FUNC
@@ -16,33 +19,50 @@ mount_boot_or_die() {
 	fi
 }
 
+read_hotp_counter() {
+  TRACE_FUNC
+  local hotp_counter_value HOTP_COUNTER_FILE
+  HOTP_COUNTER_FILE="/tmp/hotp_counter_value"
+  if [ "$CONFIG_TPM" != "y" ]; then
+    mount -o remount,rw /boot
+    if [ -s "$HOTP_COUNTER_BOOT" ]; then
+      IFS= read -r hotp_counter_value < "$HOTP_COUNTER_BOOT"
+    else
+      DEBUG "Counter read failed from $HOTP_COUNTER_BOOT"
+	    fail_unseal "HOTP counter file not found. If you just reinstalled an OS, you need to reseal the HOTP secret" || exit 1
+    fi
+    mount -o remount,ro /boot
+  elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
+    tpmr.sh counter_read -ix "$TPM2_HOTP_COUNTER_ID" >"$HOTP_COUNTER_FILE" ||
+      DEBUG "Counter read failed for index $TPM2_HOTP_COUNTER_ID"
+    hotp_counter_value="$(cut -d ':' -f2 < "$HOTP_COUNTER_FILE" | tr -d ' \n')"
+    rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+  else
+    # TPM1.2
+    tpmr.sh unseal "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$TPM_SIZE" "$HOTP_COUNTER_FILE" ||
+    		DEBUG "Unable to unseal HOTP counter"
+    IFS= read -r hotp_counter_value < "$HOTP_COUNTER_FILE"
+    rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+  fi
+  if ! [[ "$hotp_counter_value" =~ ^[0-9]+$ ]]; then
+    DEBUG "Read invalid HOTP counter data"
+	  fail_unseal "Unable to read HOTP counter" || exit 1
+  fi
+  echo -n "$hotp_counter_value"
+  return 0
+}
+
 TRACE_FUNC
 
 # Read the HOTP counter from the /boot file instead of the TPM, separate from
 # the Heads rollback counter, to avoid sharing one counter.
 # get the current value of the HOTP counter from the file
-mount_boot_or_die
-
-#check_tpm_counter $HOTP_COUNTER hotp \
-#|| DIE "Unable to find/create TPM counter"
-#counter="$TPM_COUNTER"
-#
-#counter_value=$(read_tpm_counter $counter | cut -f2 -d ' ' | awk 'gsub("^000e","")')
-#
-
-#if HOTP_COUNTER is not present, bail out
-if [ ! -f $HOTP_COUNTER ]; then
-	fail_unseal "HOTP counter file not found. If you just reinstalled an OS, you need to reseal the HOTP secret" || exit 1
+if [ "$CONFIG_TPM" != "y" ]; then
+  mount_boot_or_die
 fi
 
-# Read the counter from the file
-counter_value=$(cat "$HOTP_COUNTER" 2>/dev/null)
+hotp_counter_value="$(read_hotp_counter)"
 
-if [ "$counter_value" == "" ]; then
-	fail_unseal "Unable to read HOTP counter" || exit 1
-fi
-
-#counter_value=$(printf "%d" 0x${counter_value})
 if [ "$CONFIG_TPM" = "y" ]; then
 	if [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
 		# ensure primary handle exists before any TPM2 operation, to keep
@@ -70,25 +90,13 @@ fi
 # Truncate the secret if it is longer than the maximum HOTP secret
 truncate_max_bytes 20 "$HOTP_SECRET"
 
-if ! hotp $counter_value <"$HOTP_SECRET"; then
+if ! hotp "$hotp_counter_value" <"$HOTP_SECRET"; then
 	shred -n 10 -z -u "$HOTP_SECRET" 2>/dev/null
 	fail_unseal 'Unable to compute HOTP hash?' || exit 1
 fi
 
 shred -n 10 -z -u "$HOTP_SECRET" 2>/dev/null
 
-#Incrementing counter under $HOTP_COUNTER
-#
-# If for whatever reason, this counter is 5 counts different then on HOTP USB Security dongle, HOTP unseal fails.
-#Note: HOTP_COUNTER="/boot/kexec_hotp_counter" is not detached signed under kexec.sig since it changes
-#
-# TODO: figure out a better alternative then a counter that can be modified on disk
-#   As of now, this counter isincreased only in the validated presence of the HOTP dongle being connected per callers
-mount -o remount,rw /boot
-DEBUG "Incrementing HOTP counter under $HOTP_COUNTER"
-counter_value=$(expr $counter_value + 1)
-echo $counter_value >$HOTP_COUNTER ||
-	fail_unseal "Unable to create hotp counter file" || exit 1
-mount -o remount,ro /boot
+increment_hotp_counter "$hotp_counter_value" > /dev/null || DIE "Unable to increment hotp counter"
 
 exit 0
