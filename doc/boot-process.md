@@ -303,12 +303,6 @@ per-distro requirements, see [iso_boot.md](iso_boot.md).
 
 Called from the boot menu. Responsible for final verification and OS handoff.
 
-### TPM2 primary key hash check
-
-For TPM2 systems, verifies the SHA-256 hash of the TPM2 primary key handle
-against `/boot/kexec_primhdl_hash.txt` (if the file exists). A mismatch means
-the TPM2 primary key was regenerated without updating the stored hash.
-
 ### Boot hash verification (`verify_global_hashes`)
 
 `verify_checksums` checks the SHA-256 of every `/boot` file against
