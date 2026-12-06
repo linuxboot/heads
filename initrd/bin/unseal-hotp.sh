@@ -5,10 +5,6 @@
 . /etc/functions.sh
 
 HOTP_SECRET="/tmp/secret/hotp.key"
-HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
-TPM_SIZE=312
-TPM1_NVRAM_SPACE=505a
-TPM2_HOTP_COUNTER_ID=11fe23d
 
 mount_boot_or_die() {
 	TRACE_FUNC
@@ -17,43 +13,6 @@ mount_boot_or_die() {
 		mount -o ro /boot ||
 			DIE "Unable to mount /boot"
 	fi
-}
-
-read_hotp_counter() {
-  TRACE_FUNC
-  local hotp_counter_value HOTP_COUNTER_FILE
-  HOTP_COUNTER_FILE="/tmp/hotp_counter_value"
-  if [ "$CONFIG_TPM" != "y" ]; then
-    mount -o remount,rw /boot
-    if [ -s "$HOTP_COUNTER_BOOT" ]; then
-      IFS= read -r hotp_counter_value < "$HOTP_COUNTER_BOOT"
-    else
-      DEBUG "Counter read failed from $HOTP_COUNTER_BOOT"
-	    fail_unseal "HOTP counter file not found. If you just reinstalled an OS, you need to reseal the HOTP secret" || return 1
-    fi
-    mount -o remount,ro /boot
-  elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
-    tpmr.sh counter_read -ix "$TPM2_HOTP_COUNTER_ID" >"$HOTP_COUNTER_FILE" ||
-      DEBUG "Counter read failed for index $TPM2_HOTP_COUNTER_ID"
-    hotp_counter_value="$(cut -d ':' -f2 < "$HOTP_COUNTER_FILE" | tr -d ' \n')"
-    if [[ "$hotp_counter_value" =~ ^[0-9a-fA-F]+$ ]]; then
-      # else we will fail below, when checking for decimal value
-      hotp_counter_value="$((16#$hotp_counter_value))"
-    fi
-    rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
-  else
-    # TPM1.2
-    tpmr.sh unseal "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$TPM_SIZE" "$HOTP_COUNTER_FILE" ||
-    		DEBUG "Unable to unseal HOTP counter"
-    IFS= read -r hotp_counter_value < "$HOTP_COUNTER_FILE"
-    rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
-  fi
-  if ! [[ "$hotp_counter_value" =~ ^[0-9]+$ ]]; then
-    DEBUG "Read invalid HOTP counter data"
-	  fail_unseal "Unable to read HOTP counter" || return 1
-  fi
-  echo -n "$hotp_counter_value"
-  return 0
 }
 
 TRACE_FUNC

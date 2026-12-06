@@ -35,7 +35,12 @@ else
 fi
 
 create_hotp_counter || DIE "Unable to create HOTP counter in TPM"
-hotp_counter_value=0
+# we have to re-read it because the value might not be 1 for TPM2 as there may have been a former counter
+# and we will initialize at least at that value
+if ! hotp_counter_value="$(read_hotp_counter)"; then
+  # fail_unseal was already called now we just exit
+	exit 1
+fi
 
 # HOTP configuration requires USB token access.
 STATUS "Preparing USB security dongle access for HOTP configuration"
@@ -149,7 +154,7 @@ else
 	#hotp_initialize "$admin_pin" $HOTP_SECRET $hotp_counter_value "$DONGLE_BRAND" >/dev/null 2>&1
 	#There are more calls of hotp_initialize below
 	STATUS "Writing HOTP secret to $DONGLE_BRAND"
-	hotp_initialize "$admin_pin" $HOTP_SECRET $hotp_counter_value "$DONGLE_BRAND"
+	hotp_initialize "$admin_pin" $HOTP_SECRET "$hotp_counter_value" "$DONGLE_BRAND"
 	admin_pin_status="$?"
 	if [ "$admin_pin_status" -eq 0 ]; then
 		STATUS_OK "HOTP secret written to $DONGLE_BRAND"
@@ -199,7 +204,7 @@ if [ "$admin_pin_status" -ne 0 ]; then
 		else
 			INPUT "Wrong PIN - re-enter your $DONGLE_BRAND ${prompt_message} PIN (attempt $tries/$max_attempts):" -r -s admin_pin
 		fi
-		if hotp_initialize "$admin_pin" $HOTP_SECRET $hotp_counter_value "$DONGLE_BRAND"; then
+		if hotp_initialize "$admin_pin" $HOTP_SECRET "$hotp_counter_value" "$DONGLE_BRAND"; then
 			break
 		fi
 		if [ "$tries" -eq "$max_attempts" ]; then
