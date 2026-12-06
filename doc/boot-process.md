@@ -82,11 +82,11 @@ redirections.
 
 ### Special case: Ignore missing boot device
 
-If `CONFIG_IGNORE_MISSING_BOOT_DEV="y"` is set some steps will be omitted
-or errors caused by missing boot device will be silenced:
+If no boot device is detected *and* `CONFIG_IGNORE_MISSING_BOOT_DEV="y"` is set some steps will be omitted
+and errors caused by missing boot device are supposed to be silenced:
 * TPM rollback preflight
 * Gpg key check
-* boot device detection and signature verification.
+* boot device integrity errors, e.g. due to missing signatures.
 
 By default, this config value is not set. Users can set it to perform firmware
 verification with TOTP or HOTP and boot from USB (or an incompatible OS without
