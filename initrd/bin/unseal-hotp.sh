@@ -36,6 +36,10 @@ read_hotp_counter() {
     tpmr.sh counter_read -ix "$TPM2_HOTP_COUNTER_ID" >"$HOTP_COUNTER_FILE" ||
       DEBUG "Counter read failed for index $TPM2_HOTP_COUNTER_ID"
     hotp_counter_value="$(cut -d ':' -f2 < "$HOTP_COUNTER_FILE" | tr -d ' \n')"
+    if [[ "$hotp_counter_value" =~ ^[0-9a-fA-F]+$ ]]; then
+      # else we will fail below, when checking for decimal value
+      hotp_counter_value="$((16#$hotp_counter_value))"
+    fi
     rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
   else
     # TPM1.2
