@@ -2225,7 +2225,7 @@ create_hotp_counter() {
       DIE "Unable to create HOTP counter; TPM appears to be in a bad state. Perform OEM Factory Reset / re-ownership and try again."
     fi
     hotp_created_counter_id=$(cut -d: -f1 </tmp/counter | tr -d '\n')
-    if [ "$hotp_created_counter_id" -ne "$TPM2_HOTP_COUNTER_ID" ]; then
+    if [ "$hotp_created_counter_id" != "$TPM2_HOTP_COUNTER_ID" ]; then
       DEBUG "Expected index: $TPM2_HOTP_COUNTER_ID. But got: $hotp_created_counter_id"
       DIE "Failed to create HOTP counter at the correct index. Please report this bug."
     fi
