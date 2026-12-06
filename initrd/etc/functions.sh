@@ -2201,6 +2201,9 @@ create_hotp_counter() {
     local LABEL rc hotp_created_counter_id TPM2_HOTP_COUNTER_ID
     TPM2_HOTP_COUNTER_ID=11fe23d
     LABEL="hotp_counter"
+    DEBUG "Invoking tpmr.sh counter_delete with label $LABEL"
+    # make sure the counter does not exist yet. if so delete it.
+    tpmr.sh counter_delete -pwdc '' -la "$LABEL" -ix "$TPM2_HOTP_COUNTER_ID" 2>/dev/null
     DEBUG "Invoking tpmr.sh counter_create with label $LABEL"
     # run it, then record the exit status explicitly; the '!' operator
     # cannot be used because it would hide the real return code.

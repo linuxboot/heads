@@ -437,6 +437,12 @@ tpm1_counter_create() {
 	_tpm_auth_retry "counter_create" "stdout" "tpm1" "-pwdo" tpm counter_create "$@"
 }
 
+tpm1_counter_delete() {
+	TRACE_FUNC
+	# should only be called from TPM2. Reset TPM1 instead.
+	DIE "TPM1 counter_delete is not implemented"
+}
+
 # tpm1_counter_read - Read a TPM1 counter value (no auth needed).
 tpm1_counter_read() {
 	TRACE_FUNC
@@ -494,6 +500,25 @@ tpm2_counter_create() {
 	tpm2 nvdefine -C o -s 8 -a "ownerread|authread|authwrite|nt=1" "0x$index"
 	# On success, output the index for the caller.
 	echo "$index: (valid after an increment)"
+}
+
+tpm2_counter_delete() {
+	TRACE_FUNC
+	local pass="" label="" index=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-pwdc) pass="$2"; shift 2 ;;
+		-la) label="$2"; shift 2 ;;
+		-ix) index="$2"; shift 2 ;;
+		*) break ;;
+		esac
+	done
+	if [ -z "$index" ]; then
+    return 1
+  fi
+	_tpm_auth_retry "counter_delete" "stderr" "tpm2" "-P" \
+	tpm2 nvundefine -C o "0x$index" && return 0
+	return 1
 }
 
 tpm2_startsession() {
@@ -1178,6 +1203,9 @@ if [ "$CONFIG_TPM2_TOOLS" != "y" ]; then
 		shift
 		tpm1_counter_create "$@"
 		;;
+counter_delete)
+	tpm1_counter_delete "$@"
+	;;
 	destroy)
 		shift
 		tpm1_destroy "$@"
@@ -1267,6 +1295,9 @@ counter_increment)
 	;;
 counter_create)
 	tpm2_counter_create "$@"
+	;;
+counter_delete)
+	tpm2_counter_delete "$@"
 	;;
 destroy)
 	tpm2_destroy "$@"
