@@ -37,6 +37,13 @@ mount_boot() {
 				continue
 			fi
 		fi
+    if [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ]; then
+      # users can explicitly set this to boot smoothly from USB with firmware verification.
+      # we return 1 to signal that the boot device was not mounted but expected.
+      # the caller is responsible for handling this case appropriately
+      DEBUG "Ignoring missing boot device mode is enabled. CONFIG_BOOT_DEV=$CONFIG_BOOT_DEV"
+  	  return 1
+    fi
 
 		# CONFIG_BOOT_DEV doesn't exist or couldn't be mounted, so give user options.
 		# LUKS_PARTITION_DETECTED is set by detect_boot_device (via mount_possible_boot_device)
@@ -53,6 +60,7 @@ mount_boot() {
 			--menu "$boot_msg" 0 80 4 \
 			'u' ' Boot from USB' \
 			'b' ' Select a new boot device' \
+			'i' ' Set Ignore Missing Boot Device Mode' \
 			'm' ' Continue to the main menu' \
 			'x' ' Exit to recovery shell' \
 			2>/tmp/whiptail || recovery "GUI menu failed"
@@ -71,6 +79,14 @@ mount_boot() {
 				BG_COLOR_MAIN_MENU="normal"
 			fi
 			;;
+    i)
+      if config-gui.sh ignore_missing_boot_dev; then
+        # set CONFIG_IGNORE_MISSING_BOOT_DEV
+        # shellcheck source=/dev/null
+        . /tmp/config
+        BG_COLOR_MAIN_MENU="normal"
+      fi
+      ;;
 		m)
 			skip_to_menu="true"
 			break
@@ -136,7 +152,15 @@ gate_reseal_with_integrity_report() {
 	local report_rc=$?
 	DEBUG "gate_reseal_with_integrity_report: report_integrity_measurements rc=$report_rc"
 	DEBUG "gate_reseal_with_integrity_report: INTEGRITY_REPORT_HASH_STATE=$INTEGRITY_REPORT_HASH_STATE"
-	if [ "$INTEGRITY_REPORT_HASH_STATE" != "OK" ]; then
+	if [ "$INTEGRITY_REPORT_HASH_STATE" = "OK" ]; then
+    DEBUG "gate_reseal_with_integrity_report: integrity is OK, skipping investigation and detached signature verification"
+    STATUS_OK "Integrity checks passed for reseal prerequisites"
+	elif [ "$INTEGRITY_REPORT_HASH_STATE" = "UNTRUSTED (DETACHED SIGNATURE MISSING)" ] \
+	  && [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ] \
+	  && ! mount_boot; then
+      DEBUG "gate_reseal_with_integrity_report: boot device is missing. ignored per enabled CONFIG_IGNORE_MISSING_BOOT_DEV"
+      STATUS "Integrity checks passed for reseal prerequisites. Boot device is missing."
+	else
 		DEBUG "returned from integrity report, now running investigation"
 		STATUS "Investigating integrity discrepancies before resealing"
 		if ! investigate_integrity_discrepancies; then
@@ -157,9 +181,6 @@ gate_reseal_with_integrity_report() {
 				--msgbox "$sig_fail_msg" 0 80
 			return 1
 		fi
-		STATUS_OK "Integrity checks passed for reseal prerequisites"
-	else
-		DEBUG "gate_reseal_with_integrity_report: integrity is OK, skipping investigation and detached signature verification"
 		STATUS_OK "Integrity checks passed for reseal prerequisites"
 	fi
 
@@ -234,6 +255,11 @@ generate_totp_hotp() {
 prompt_missing_gpg_key_action() {
 	TRACE_FUNC
 	local retry_label retry_msg
+	# we don't want to prompt the user for a missing gpg key if there is no /boot device
+	# and the config tells us to ignore these errors.
+  if [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ] && ! mount_boot; then
+    return 1
+  fi
 	if [ "$CONFIG_HAVE_GPG_KEY_BACKUP" = "y" ]; then
 		retry_label=" Retry (insert $DONGLE_BRAND or backup USB drive)"
 		retry_msg="Cannot sign /boot because no private GPG signing key is available ($DONGLE_BRAND not inserted, wiped, or key not set up).\n\nInsert your $DONGLE_BRAND or backup USB drive and retry.\n\nHow would you like to proceed?"
@@ -837,62 +863,57 @@ reset_tpm() {
 			fi
 
 			# now that the TPM is reset, remove invalid TPM counter files
-			mount_boot
-			mount -o rw,remount /boot
-			#TODO: this is really problematic, we should really remove the primary handle hash
+			if mount_boot; then
+        mount -o rw,remount /boot
+        rm -f /boot/kexec_rollback.txt
 
-			STATUS "Removing rollback and primary handle hashes under /boot"
+        # create Heads TPM counter before any others
+        check_tpm_counter /boot/kexec_rollback.txt "" "$tpm_owner_passphrase" ||
+          DIE "Unable to find/create tpm counter"
 
-			DEBUG "Removing /boot/kexec_rollback.txt and /boot/kexec_primhdl_hash.txt"
-			rm -f /boot/kexec_rollback.txt
-			rm -f /boot/kexec_primhdl_hash.txt
+        TRACE_FUNC
 
-			# create Heads TPM counter before any others
-			check_tpm_counter /boot/kexec_rollback.txt "" "$tpm_owner_passphrase" ||
-				DIE "Unable to find/create tpm counter"
+        TPM_COUNTER=$(cut -d: -f1 </tmp/counter)
+        DEBUG "TPM_COUNTER: $TPM_COUNTER"
+        #TPM_COUNTER can be empty
 
-			TRACE_FUNC
+        increment_tpm_counter "$TPM_COUNTER" "$tpm_owner_passphrase" ||
+          DIE "Unable to increment tpm counter"
 
-			TPM_COUNTER=$(cut -d: -f1 </tmp/counter)
-			DEBUG "TPM_COUNTER: $TPM_COUNTER"
-			#TPM_COUNTER can be empty
+        DO_WITH_DEBUG sha256sum /tmp/counter-$TPM_COUNTER >/boot/kexec_rollback.txt ||
+          DIE "Unable to create rollback file"
 
-			increment_tpm_counter "$TPM_COUNTER" "$tpm_owner_passphrase" ||
-				DIE "Unable to increment tpm counter"
-
-			DO_WITH_DEBUG sha256sum /tmp/counter-$TPM_COUNTER >/boot/kexec_rollback.txt ||
-				DIE "Unable to create rollback file"
-
-			TRACE_FUNC
-			# As a countermeasure for existing primary handle hash, we will now force sign /boot without it.
-			# The DUK seal always includes PCR 5; it binds the live value when extra
-			# kernel modules are expected and the zeroed future value otherwise.
-			# The TOTP/HOTP shared secret (PCRs
-			# 0,1,2,3,4,7) is sealed by seal-totp.sh; HOTP unseals that shared
-			# secret and seals nothing of its own. GPG card needs USB to be
-			# enabled first.
-			STATUS "Preparing USB and GPG signing key access for /boot signing"
-			enable_usb
-			if wait_for_gpg_card; then
-				STATUS_OK "USB initialized and GPG card is accessible for /boot signing"
-			else
-				WARN "GPG card was not accessible during /boot signing preparation; retrying through key checks"
+        TRACE_FUNC
+        # As a countermeasure for existing primary handle hash, we will now force sign /boot without it.
+        # The DUK seal always includes PCR 5; it binds the live value when extra
+        # kernel modules are expected and the zeroed future value otherwise.
+        # The TOTP/HOTP shared secret (PCRs
+        # 0,1,2,3,4,7) is sealed by seal-totp.sh; HOTP unseals that shared
+        # secret and seals nothing of its own. GPG card needs USB to be
+        # enabled first.
+        STATUS "Preparing USB and GPG signing key access for /boot signing"
+        enable_usb
+        if wait_for_gpg_card; then
+          STATUS_OK "USB initialized and GPG card is accessible for /boot signing"
+        else
+          WARN "GPG card was not accessible during /boot signing preparation; retrying through key checks"
+        fi
+        while true; do
+          GPG_KEY_COUNT=$(gpg -K 2>/dev/null | wc -l)
+          if [ "$GPG_KEY_COUNT" -eq 0 ]; then
+            prompt_missing_gpg_key_action || return 1
+            wait_for_gpg_card || true
+          else
+            if ! update_checksums; then
+              whiptail_error --title 'ERROR' \
+                --msgbox "Failed to update checksums / sign default config" 0 80
+              return 1
+            fi
+            break
+          fi
+        done
+        mount -o ro,remount /boot
 			fi
-			while true; do
-				GPG_KEY_COUNT=$(gpg -K 2>/dev/null | wc -l)
-				if [ "$GPG_KEY_COUNT" -eq 0 ]; then
-					prompt_missing_gpg_key_action || return 1
-					wait_for_gpg_card || true
-				else
-					if ! update_checksums; then
-						whiptail_error --title 'ERROR' \
-							--msgbox "Failed to update checksums / sign default config" 0 80
-						return 1
-					fi
-					break
-				fi
-			done
-			mount -o ro,remount /boot
 
 			# Reset completed and reseal prerequisites were rebuilt.
 			# Clear stale preflight marker before generating fresh TOTP/HOTP.
@@ -912,7 +933,10 @@ reset_tpm() {
 
 select_os_boot_option() {
 	TRACE_FUNC
-	mount_boot
+	if ! mount_boot; then
+    whiptail_warning --title 'WARNING: Ignore Missing Boot Dev Enabled' --msgbox "Ignore Missing Boot Dev is Enabled.\nNo boot device found.\n\nPress OK to return to the Main Menu" 0 80
+    return
+	fi
 	if verify_global_hashes; then
 		DO_WITH_DEBUG kexec-select-boot.sh -m -b /boot -c "grub.cfg" -g
 	fi
@@ -921,9 +945,7 @@ select_os_boot_option() {
 # Verify global hashes and boot the saved default; only a genuine failure reaches recovery.
 attempt_default_boot() {
 	TRACE_FUNC
-	mount_boot
-
-	if ! verify_global_hashes; then
+	if ! mount_boot || ! verify_global_hashes; then
 		return
 	fi
 	DEFAULT_FILE=$(find /boot/kexec_default.*.txt 2>/dev/null | head -1)
@@ -949,7 +971,11 @@ force_unsafe_boot() {
 	# Run the menu selection in "force" mode, bypassing hash checks
 	if (whiptail_warning --title 'Unsafe Forced Boot Selected!' \
 		--yesno "WARNING: You have chosen to skip all tamper checks and boot anyway.\n\nThis is an unsafe option!\n\nDo you want to proceed?" 0 80); then
-		mount_boot && kexec-select-boot.sh -m -b /boot -c "grub.cfg" -g -f
+    if ! mount_boot; then
+      whiptail_warning --title 'WARNING: Ignore Missing Boot Dev Enabled' --msgbox "Ignore Missing Boot Dev is Enabled.\nNo boot device found.\n\nPress OK to return to the Main Menu" 0 80
+      return
+    fi
+		kexec-select-boot.sh -m -b /boot -c "grub.cfg" -g -f
 	fi
 }
 
@@ -991,20 +1017,22 @@ if [ -x /bin/hotp_verification ]; then
 	detect_usb_security_dongle_branding
 fi
 
+boot_device_detected="n"
 if detect_boot_device; then
+  boot_device_detected="y"
 	# /boot device with installed OS found
 	clean_boot_check
 else
 	# can't determine /boot device or no OS installed,
 	# so fall back to interactive selection
-	mount_boot
+	mount_boot && boot_device_detected="y"
 fi
 
 # Fail early on rollback-counter inconsistencies before presenting TOTP/HOTP
 # recovery prompts. This avoids guiding users into reseal flows when TPM
 # rollback state is already invalid.
 rollback_preflight_failed="n"
-if ! preflight_rollback_counter_before_reseal /boot/kexec_rollback.txt "" return; then
+if [[ "$boot_device_detected" = "y" ]] && ! preflight_rollback_counter_before_reseal /boot/kexec_rollback.txt "" return; then
 	rollback_preflight_failed="y"
 	BG_COLOR_MAIN_MENU="error"
 	preflight_error_msg="$(cat /tmp/rollback_preflight_error 2>/dev/null)"
@@ -1107,7 +1135,7 @@ if [ "$rollback_preflight_failed" != "y" ]; then
 	# show the correct status.
 	update_totp && update_hotp
 
-	if [ "$HOTP" = "Success" -a -n "$CONFIG_AUTO_BOOT_TIMEOUT" ]; then
+	if [ "$HOTP" = "Success" ] && [ -n "$CONFIG_AUTO_BOOT_TIMEOUT" ]; then
 		prompt_auto_default_boot
 	fi
 fi

@@ -80,6 +80,18 @@ and exports it as `HEADS_TTY` and `GPG_TTY`. This ensures that all interactive
 prompts and GPG operations reach the correct terminal regardless of stdout/stderr
 redirections.
 
+### Special case: Ignore missing boot device
+
+If no boot device is detected *and* `CONFIG_IGNORE_MISSING_BOOT_DEV="y"` is set some steps will be omitted
+and errors caused by missing boot device are supposed to be silenced:
+* TPM rollback preflight
+* Gpg key check
+* boot device integrity errors, e.g. due to missing signatures.
+
+By default, this config value is not set. Users can set it to perform firmware
+verification with TOTP or HOTP and boot from USB (or an incompatible OS without
+a separate boot partition). 
+
 ### TPM rollback preflight
 
 Before showing any menu, `gui-init` verifies that the TPM rollback counter is
@@ -302,12 +314,6 @@ per-distro requirements, see [iso_boot.md](iso_boot.md).
 ## Stage 3: kexec-select-boot
 
 Called from the boot menu. Responsible for final verification and OS handoff.
-
-### TPM2 primary key hash check
-
-For TPM2 systems, verifies the SHA-256 hash of the TPM2 primary key handle
-against `/boot/kexec_primhdl_hash.txt` (if the file exists). A mismatch means
-the TPM2 primary key was regenerated without updating the stored hash.
 
 ### Boot hash verification (`verify_global_hashes`)
 

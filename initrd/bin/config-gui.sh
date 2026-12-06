@@ -32,6 +32,7 @@ while true; do
 
 		dynamic_config_options=(
 			'b' ' Change the /boot device'
+      'i' ' Ignore missing /boot device'
 		)
 
 		# Options that don't apply to basic mode
@@ -305,6 +306,34 @@ while true; do
 			fi
 		fi
 		;;
+	"i")
+		if [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" != "y" ]; then
+		  if [ "$CONFIG_RESTRICTED_BOOT" = "y" ]; then
+        whiptail_error --title 'Restricted Boot Active' \
+          --msgbox "Disable Restricted Boot to enable Ignore Missing Boot Dev Mode." 0 80
+			elif (whiptail --title "Enable Ignore Missing Boot Dev Mode?" \
+        --yesno "This will remove all checks depending on a /boot device.\nRelated errors will be ignored.
+                    \nYou should enable it if you do not have a bootable OS on an internal\npartition and if you want to use $CONFIG_BRAND_NAME for firmware verification,\ne.g. to boot from USB.
+                    \n\nDo you want to proceed?" 0 80); then
+
+				set_user_config "CONFIG_IGNORE_MISSING_BOOT_DEV" "y"
+
+				whiptail_type $BG_COLOR_MAIN_MENU --title 'Config change successful' \
+					--msgbox "$CONFIG_BRAND_NAME Ignore Missing Boot Dev mode enabled;\nsave the config change and reboot for it to go into effect." 0 80
+
+			fi
+		else
+			if (whiptail --title "Disable Ignore Missing Boot Dev Mode?" \
+				--yesno "This will enable expecting a /boot device (the default).\nRelated errors will not be ignored anymore.
+                    \n\nDo you want to proceed?" 0 80); then
+
+				set_user_config "CONFIG_IGNORE_MISSING_BOOT_DEV" "n"
+
+				whiptail_type $BG_COLOR_MAIN_MENU --title 'Config change successful' \
+					--msgbox "$CONFIG_BRAND_NAME Ignore Missing Boot Dev mode has been disabled;\nsave the config change and reboot for it to go into effect." 0 80
+			fi
+		fi
+		;;
 	"P")
 		if [ "$CONFIG_RESTRICTED_BOOT" = "y" ]; then
 			whiptail_error --title 'Restricted Boot Active' \
@@ -336,7 +365,10 @@ while true; do
 		;;
 	"L")
 		if [ "$CONFIG_RESTRICTED_BOOT" != "y" ]; then
-			if (whiptail --title 'Enable Restricted Boot Mode?' \
+		  if [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ]; then
+      			whiptail_error --title 'Ignore Missing Boot Dev Mode Active' \
+      				--msgbox "Disable Ignore Missing Boot Dev Mode to enable Restricted Boot." 0 80
+			elif (whiptail --title 'Enable Restricted Boot Mode?' \
 				--yesno "Restricted Boot allows booting:
                     \n* Signed installed OS
                     \n* Signed ISOs from USB
