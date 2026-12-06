@@ -29,7 +29,7 @@ read_hotp_counter() {
       IFS= read -r hotp_counter_value < "$HOTP_COUNTER_BOOT"
     else
       DEBUG "Counter read failed from $HOTP_COUNTER_BOOT"
-	    fail_unseal "HOTP counter file not found. If you just reinstalled an OS, you need to reseal the HOTP secret" || exit 1
+	    fail_unseal "HOTP counter file not found. If you just reinstalled an OS, you need to reseal the HOTP secret" || return 1
     fi
     mount -o remount,ro /boot
   elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
@@ -50,7 +50,7 @@ read_hotp_counter() {
   fi
   if ! [[ "$hotp_counter_value" =~ ^[0-9]+$ ]]; then
     DEBUG "Read invalid HOTP counter data"
-	  fail_unseal "Unable to read HOTP counter" || exit 1
+	  fail_unseal "Unable to read HOTP counter" || return 1
   fi
   echo -n "$hotp_counter_value"
   return 0
@@ -65,7 +65,10 @@ if [ "$CONFIG_TPM" != "y" ]; then
   mount_boot_or_die
 fi
 
-hotp_counter_value="$(read_hotp_counter)"
+if ! hotp_counter_value="$(read_hotp_counter)"; then
+  # fail_unseal was already called now we just exit
+	exit 1
+fi
 
 if [ "$CONFIG_TPM" = "y" ]; then
 	if [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
