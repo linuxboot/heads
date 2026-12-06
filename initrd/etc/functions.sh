@@ -2247,14 +2247,12 @@ read_hotp_counter() {
   if [ "$CONFIG_TPM" != "y" ]; then
     local HOTP_COUNTER_BOOT
     HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
-    mount -o remount,rw /boot
     if [ -s "$HOTP_COUNTER_BOOT" ]; then
       IFS= read -r hotp_counter_value < "$HOTP_COUNTER_BOOT"
     else
       DEBUG "Counter read failed from $HOTP_COUNTER_BOOT"
 	    fail_unseal "HOTP counter file not found. If you just reinstalled an OS, you need to reseal the HOTP secret" || return 1
     fi
-    mount -o remount,ro /boot
   elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
     local TPM2_HOTP_COUNTER_ID
     TPM2_HOTP_COUNTER_ID=11fe23d
