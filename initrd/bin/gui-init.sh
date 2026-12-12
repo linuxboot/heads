@@ -134,6 +134,10 @@ prompt_update_checksums() {
 gate_reseal_with_integrity_report() {
 	TRACE_FUNC
 	local token_ok="y"
+	# Reset per call so a later validated gate leaves no stale skip state
+	# for the mounted-branch reseal guards in update_totp, both update_hotp
+	# sites, and show_tpm_totp_hotp_options_menu (four guards total).
+	GATE_SKIPPED_SIGNATURE_VALIDATION=""
 	if tpm_reset_required; then
 		debug_tpm_reset_required_state
 		whiptail_error --title 'ERROR: TPM Reset Required' \
@@ -159,6 +163,9 @@ gate_reseal_with_integrity_report() {
 		&& [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ] \
 		&& ! mount_boot; then
 		DEBUG "gate_reseal_with_integrity_report: boot device is missing. ignored per enabled CONFIG_IGNORE_MISSING_BOOT_DEV"
+		# No signature validation runs on this path; update_totp's
+		# mounted-branch reseal guard re-checks /boot when it sees this.
+		GATE_SKIPPED_SIGNATURE_VALIDATION="y"
 		STATUS "Integrity checks passed for reseal prerequisites. Boot device is missing."
 	else
 		DEBUG "returned from integrity report, now running investigation"
@@ -214,6 +221,17 @@ gate_reseal_with_integrity_report() {
 	fi
 	INTEGRITY_GATE_REQUIRED="n"
 	return 0
+}
+
+verify_boot_signature_for_reseal() {
+	TRACE_FUNC
+	if detached_kexec_signature_valid /boot; then
+		return 0
+	fi
+	WARN "Detached signature verification failed; refusing reseal action"
+	whiptail_error --title 'ERROR: Signature Verification Failed' \
+		--msgbox "Cannot proceed with sealing new secrets because /boot/kexec.sig could not be verified with your current keyring.\n\nTreat /boot as untrusted and recover ownership first." 0 80
+	return 1
 }
 
 generate_totp_hotp() {
@@ -356,6 +374,14 @@ EOF
 						update_totp || true
 						BG_COLOR_MAIN_MENU="normal"
 						if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null; then
+							# The gate's ignore-missing-boot path skipped signature
+							# validation, but /boot is present now.  A reseal re-signs
+							# /boot via update_checksums, so the signature must be
+							# verified first; detached_kexec_signature_valid returns 1
+							# on failure and the reseal is refused here.
+							if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+								return 1
+							fi
 							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
 						elif [ "$CONFIG_TPM" = "y" ]; then
 							# This command is the tail of update_totp(): its status becomes the
@@ -521,12 +547,21 @@ update_hotp() {
 					HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh)
 					[ -n "$HOTP" ] && hotp_verification check "$HOTP" >/dev/null 2>&1 && HOTP="Success"
 					BG_COLOR_MAIN_MENU="normal"
-					if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null || [ "$CONFIG_TPM" = "y" ]; then
-						# A TPM board with /boot not mountable still reseals:
-						# reseal_tpm_disk_decryption_key applies its own mount/policy
-						# (recovery with the flag unset, or a documented return 1 under
-						# CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this status
-						# on this path, so no acceptance tail is needed.
+					if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null; then
+						# The gate's ignore-missing-boot path skipped signature
+						# validation, but /boot is present now.  A reseal re-signs
+						# /boot via update_checksums, so the signature must be
+						# verified first; detached_kexec_signature_valid returns 1
+						# on failure and the reseal is refused here.
+						if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+							return 1
+						fi
+						reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
+					elif [ "$CONFIG_TPM" = "y" ]; then
+						# /boot not mountable on a TPM board: let reseal_tpm_disk_decryption_key
+						# apply its own mount/policy (recovery with the flag unset, a documented
+						# return 1 under CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this
+						# status on this path, so no acceptance tail is needed.
 						reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
 					fi
 					# no TPM and no /boot: nothing to reseal on this path.
@@ -561,12 +596,21 @@ update_hotp() {
 					HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh)
 					[ -n "$HOTP" ] && hotp_verification check "$HOTP" >/dev/null 2>&1 && HOTP="Success"
 					BG_COLOR_MAIN_MENU="normal"
-					if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null || [ "$CONFIG_TPM" = "y" ]; then
-						# A TPM board with /boot not mountable still reseals:
-						# reseal_tpm_disk_decryption_key applies its own mount/policy
-						# (recovery with the flag unset, or a documented return 1 under
-						# CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this status
-						# on this path, so no acceptance tail is needed.
+					if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null; then
+						# The gate's ignore-missing-boot path skipped signature
+						# validation, but /boot is present now.  A reseal re-signs
+						# /boot via update_checksums, so the signature must be
+						# verified first; detached_kexec_signature_valid returns 1
+						# on failure and the reseal is refused here.
+						if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+							return 1
+						fi
+						reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
+					elif [ "$CONFIG_TPM" = "y" ]; then
+						# /boot not mountable on a TPM board: let reseal_tpm_disk_decryption_key
+						# apply its own mount/policy (recovery with the flag unset, a documented
+						# return 1 under CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this
+						# status on this path, so no acceptance tail is needed.
 						reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
 					fi
 					# no TPM and no /boot: nothing to reseal on this path.
@@ -850,12 +894,21 @@ show_tpm_totp_hotp_options_menu() {
 	case "$option" in
 	g)
 		if gate_reseal_with_integrity_report && generate_totp_hotp; then
-			if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null || [ "$CONFIG_TPM" = "y" ]; then
-				# A TPM board with /boot not mountable still reseals:
-				# reseal_tpm_disk_decryption_key applies its own mount/policy
-				# (recovery with the flag unset, or a documented return 1 under
-				# CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this status
-				# on this path, so no acceptance tail is needed.
+			if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null; then
+				# The gate's ignore-missing-boot path skipped signature
+				# validation, but /boot is present now.  A reseal re-signs
+				# /boot via update_checksums, so the signature must be
+				# verified first; detached_kexec_signature_valid returns 1
+				# on failure and the reseal is refused here.
+				if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+					return 1
+				fi
+				reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
+			elif [ "$CONFIG_TPM" = "y" ]; then
+				# /boot not mountable on a TPM board: let reseal_tpm_disk_decryption_key
+				# apply its own mount/policy (recovery with the flag unset, a documented
+				# return 1 under CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this
+				# status on this path, so no acceptance tail is needed.
 				reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
 			fi
 			# no TPM and no /boot: nothing to reseal on this path.
