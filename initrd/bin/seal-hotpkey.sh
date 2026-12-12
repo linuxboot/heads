@@ -34,14 +34,6 @@ else
 	mount_boot || exit 1
 fi
 
-create_hotp_counter || DIE "Unable to create HOTP counter in TPM"
-# we have to re-read it because the value might not be 1 for TPM2 as there may have been a former counter
-# and we will initialize at least at that value
-if ! hotp_counter_value="$(read_hotp_counter)"; then
-	# fail_unseal was already called now we just exit
-	exit 1
-fi
-
 # HOTP configuration requires USB token access.
 STATUS "Preparing USB security dongle access for HOTP configuration"
 enable_usb
@@ -97,6 +89,13 @@ STATUS_OK "$DONGLE_BRAND is present for HOTP setup"
 # Re-detect branding now that the dongle is confirmed present.
 detect_usb_security_dongle_branding
 DEBUG "$DONGLE_BRAND detected via USB VID:PID"
+
+create_hotp_counter || DIE "Unable to create HOTP counter"
+# value may not be 1 for TPM2 (former counter); re-read to init at least that
+if ! hotp_counter_value="$(read_hotp_counter)"; then
+	# fail_unseal was already called now we just exit
+	exit 1
+fi
 
 # Truncate the secret if it is longer than the maximum HOTP secret
 truncate_max_bytes 20 "$HOTP_SECRET"
