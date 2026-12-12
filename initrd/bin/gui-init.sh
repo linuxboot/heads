@@ -882,10 +882,20 @@ show_boot_options_menu() {
 
 show_tpm_totp_hotp_options_menu() {
 	TRACE_FUNC
+	# The generate entry needs a TPM or a readable ROM (CONFIG_FLASH_OPTIONS)
+	# for the no-TPM secret derivation, and reset needs a TPM.
+	local gen_entry=()
+	local reset_entry=()
+	if [ "$CONFIG_TPM" = "y" ] || [ -n "$CONFIG_FLASH_OPTIONS" ]; then
+		gen_entry=('g' ' Generate new TOTP/HOTP secret')
+	fi
+	if [ "$CONFIG_TPM" = "y" ]; then
+		reset_entry=('r' ' Reset the TPM')
+	fi
 	whiptail_type $BG_COLOR_MAIN_MENU --title "TPM/TOTP/HOTP Options" \
 		--menu "Select An Option" 0 80 10 \
-		'g' ' Generate new TOTP/HOTP secret' \
-		'r' ' Reset the TPM' \
+		"${gen_entry[@]}" \
+		"${reset_entry[@]}" \
 		't' ' TOTP/HOTP does not match after refresh, troubleshoot' \
 		'm' ' <-- Return to main menu' \
 		2>/tmp/whiptail || recovery "GUI menu failed"
