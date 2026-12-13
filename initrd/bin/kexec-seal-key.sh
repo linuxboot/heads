@@ -47,6 +47,7 @@ KEY_LVM="$paramsdir/kexec_key_lvm.txt"
 if [ ! -r "$KEY_DEVICES" ]; then
 	DIE "No devices defined for disk encryption"
 fi
+require_boot_usb_for_sealing
 key_devices=$(cut -d\  -f1 "$KEY_DEVICES" | tr '\n' ' ')
 DEBUG "Devices defined for disk encryption: $key_devices"
 
@@ -285,7 +286,7 @@ tpmr.sh pcrread -a 3 "$pcrf"
 # PCR 4 is sealed at its value before the normal boot extend (read from the
 # event log); "generic" is extended later, after unseal, to block further unsealing.
 tpmr.sh calcfuturepcr 4 >>"$pcrf"
-if [ "$CONFIG_USER_USB_KEYBOARD" = "y" ] || [ "$CONFIG_USB_KEYBOARD_REQUIRED" = "y" ] || [ -r /lib/modules/libata.ko ] || [ -x /bin/hotp_verification ]; then
+if [ "$CONFIG_USER_USB_KEYBOARD" = "y" ] || [ "$CONFIG_USB_KEYBOARD_REQUIRED" = "y" ] || [ "$CONFIG_BOOT_USB_STORAGE" = "y" ] || [ -r /lib/modules/libata.ko ] || [ -x /bin/hotp_verification ]; then
 	DEBUG "Sealing LUKS TPM Disk Unlock Key with PCR5 involvement (additional kernel modules are loaded per board config)..."
 	# Here, we take pcr 5 into consideration if modules are expected to be measured+loaded
 	tpmr.sh pcrread -a 5 "$pcrf"

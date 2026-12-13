@@ -64,10 +64,7 @@ mount_boot() {
 			exec /bin/usb-init.sh
 			;;
 		b)
-			if config-gui.sh boot_device_select; then
-				# update CONFIG_BOOT_DEV
-				# shellcheck source=/dev/null
-				. /tmp/config
+			if run_config_menu boot_device_select; then
 				BG_COLOR_MAIN_MENU="normal"
 			fi
 			;;
@@ -702,7 +699,7 @@ show_options_menu() {
 		prompt_update_checksums
 		;;
 	c)
-		config-gui.sh
+		run_config_menu
 		;;
 	f)
 		flash-gui.sh
@@ -991,7 +988,7 @@ if [ -x /bin/hotp_verification ]; then
 	detect_usb_security_dongle_branding
 fi
 
-if detect_boot_device; then
+if detect_boot_device --normal-boot; then
 	# /boot device with installed OS found
 	clean_boot_check
 else

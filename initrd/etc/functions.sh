@@ -1220,6 +1220,20 @@ set_user_config() {
 	. /tmp/config
 }
 
+# Refresh the active GUI after the child menu, even if a later choice failed.
+run_config_menu() {
+	local config_status=0 active_boot=${CONFIG_BOOT_DEV:-} selection_file
+	selection_file=$(mktemp) || return 1
+	HEADS_REPORT_BOOT_SELECTION=y config-gui.sh "$@" 3>"$selection_file" || config_status=$?
+	. /tmp/config || config_status=$?
+	# Keep the discovered device unless this menu saved an explicit choice.
+	if ! grep -Fxq selected "$selection_file"; then
+		CONFIG_BOOT_DEV=$active_boot
+	fi
+	rm -f -- "$selection_file"
+	return "$config_status"
+}
+
 # Load a config value to a variable, defaulting to empty.  Does not fail if the
 # config is not set (since it would expand to empty by default).
 load_config_value() {
@@ -1702,21 +1716,58 @@ reseal_tpm_disk_decryption_key() {
 	fi
 }
 
-# Enable USB storage (if not already enabled), and wait for storage devices to
-# be detected.  If USB storage was already enabled, no wait occurs, this would
-# have happened already when USB storage was enabled.
+# Load storage if needed. Discovery can wait for one specific device even
+# when the module was already loaded and another USB disk is visible.
+# The boot detector manages its own shared wait for configured and fallback
+# devices and can request just the module load.
 enable_usb_storage() {
 	TRACE_FUNC
+	local target=${1:-} attempt
 	if ! lsmod | grep -q usb_storage; then
-		timeout=0
 		STATUS "Scanning for USB storage devices"
 		insmod.sh /lib/modules/usb-storage.ko >/dev/null 2>&1 ||
 			DIE "usb_storage: module load failed"
-		while [[ $(list_usb_storage | wc -l) -eq 0 ]]; do
-			[[ $timeout -ge 8 ]] && break
-			sleep 1
-			timeout=$(($timeout + 1))
-		done
+	elif [ -z "$target" ]; then
+		return 0
+	fi
+	[[ $target != --load-only ]] || return 0
+	for ((attempt=0; attempt<8; attempt++)); do
+		if [ -n "$target" ]; then
+			[ ! -e "$target" ] || break
+		elif [[ $(list_usb_storage | wc -l) -ne 0 ]]; then
+			break
+		fi
+		sleep 1
+	done
+}
+
+# Make external /boot storage available without entering the USB boot path.
+# An unset option preserves the existing on-demand USB storage behavior.
+enable_boot_usb_storage() {
+	TRACE_FUNC
+	if [ "${CONFIG_BOOT_USB_STORAGE:-n}" != "y" ]; then
+		return 0
+	fi
+	# The OEM reset's DIE sends TERM to the top-level process. This optional
+	# path must stop its loader and let the caller handle the failure.
+	(
+		# insmod.sh sources its own DIE in a child shell. Optional failures
+		# must reach discovery without waiting for input in either process.
+		export HEADS_INSMOD_NO_PROMPT=y
+		DIE() { WARN "$*"; exit 1; }
+		# insmod measures before loading. A failed/interrupted attempt may
+		# have extended PCR 5; a successful retry cannot undo that extension.
+		local pending
+		pending=$(mktemp /tmp/boot-usb-pending.XXXXXX) || DIE "Cannot track the USB module measurements"
+		enable_usb && enable_usb_storage "$@" && rm -- "$pending"
+	)
+}
+
+require_boot_usb_for_sealing() {
+	# A bootable internal disk may have been found after a partial USB load.
+	# Refuse the tainted session even if the option has since been toggled off.
+	if compgen -G '/tmp/boot-usb-pending.*' >/dev/null || ! enable_boot_usb_storage --load-only; then
+		DIE "USB module measurements are incomplete. Reboot and retry before sealing the DUK."
 	fi
 }
 
@@ -2498,10 +2549,13 @@ escape_zero() {
 # may be intepreted by `whiptail`, `less` et al (e.g. \n, \b, ...).
 assert_signable() {
 	TRACE_FUNC
-	# ensure /boot mounted
-	detect_boot_device
+	detect_boot_device || return 1
+	assert_mounted_boot_signable
+}
 
-	find /boot -print0 >/tmp/signable.ref
+assert_mounted_boot_signable() {
+	TRACE_FUNC
+	find /boot -print0 >/tmp/signable.ref || DIE "Unable to enumerate files on /boot."
 	local del='\001-\037\134\177-\377'
 	LC_ALL=C tr -d "$del" </tmp/signable.ref >/tmp/signable.del || DIE "Failed to execute tr."
 	if ! cmp -s "/tmp/signable.ref" "/tmp/signable.del" &>/dev/null; then
@@ -2663,12 +2717,13 @@ is_gpt_bios_grub() {
 # errors.
 #
 # Any existing /boot is unmounted.  If the device is a reasonable boot device,
-# it's left mounted on /boot.
+# it's left mounted on /boot. Return 1 for an unsuitable device or 2 if its
+# capacity or read-only mount is not ready and USB discovery may try again.
 mount_possible_boot_device() {
 	TRACE_FUNC
 
 	local BOOT_DEV="$1"
-	local PARTITION_TYPE
+	local sectors
 
 	# Unmount anything on /boot.  Ignore failure since there might not be
 	# anything.  If there is something mounted and we cannot unmount it for
@@ -2692,24 +2747,47 @@ mount_possible_boot_device() {
 		return 1
 	fi
 
-	# Get the size of BOOT_DEV in 512-byte sectors
-	sectors=$(blockdev --getsz "$BOOT_DEV")
+	# A USB node can appear before it reports its capacity in 512-byte sectors.
+	if ! sectors=$(blockdev --getsz "$BOOT_DEV" 2>/dev/null) || [[ ! $sectors =~ ^0*[1-9][0-9]*$ ]]; then
+		DEBUG "Capacity unavailable for $BOOT_DEV"
+		return 2
+	fi
 
 	# Check if the partition is small (less than 2MB, which is 4096 sectors)
 	if [ "$sectors" -lt 4096 ]; then
 		DEBUG "Partition $BOOT_DEV is very small, likely BIOS boot. Skipping mount."
 		return 1
-	else
-		DEBUG "Try mounting $BOOT_DEV as /boot"
-		if mount -o ro "$BOOT_DEV" /boot >/dev/null 2>&1; then
-			if ls -d /boot/grub* >/dev/null 2>&1; then
-				# This device is a reasonable boot device
-				return 0
-			fi
-			umount /boot || true
-		fi
 	fi
+	DEBUG "Try mounting $BOOT_DEV as /boot"
+	mount -o ro "$BOOT_DEV" /boot >/dev/null 2>&1 || return 2
+	if ls -d /boot/grub* >/dev/null 2>&1; then
+		return 0
+	fi
+	umount /boot || true
+	return 1
+}
 
+# A device can appear under several names in one poll. Retry a transient
+# capacity or mount failure on the next poll and keep conclusive rejections.
+# Return 2 while a named device is absent or not ready, 1 for a rejection.
+try_boot_device() {
+	local dev=$1 poll=$3 identity
+	local -n probes=$2
+	[[ -n $dev ]] || return 1
+	[[ -e $dev ]] || return 2
+	identity=$(stat -Lc '%d:%i' "$dev" 2>/dev/null) || return 2
+	case ${probes[$identity]:-} in
+	rejected) return 1 ;;
+	"$poll") return 2 ;;
+	esac
+	if mount_possible_boot_device "$dev"; then
+		CONFIG_BOOT_DEV="$dev"
+		return 0
+	elif [[ $? == 2 ]]; then
+		probes[$identity]=$poll
+		return 2
+	fi
+	probes[$identity]=rejected
 	return 1
 }
 
@@ -2717,7 +2795,8 @@ mount_possible_boot_device() {
 # mount /boot if successful
 detect_boot_device() {
 	TRACE_FUNC
-	local devname mounted_boot_dev
+	local devname mounted_boot_dev partition_dev remaining=0 poll_usb=n
+	local -A device_probes=()
 	DEBUG "CONFIG_BOOT_DEV=$CONFIG_BOOT_DEV"
 	# If /boot is already mounted and appears to be a valid boot tree, just
 	# use its device.  This avoids remount churn and makes the later lookup
@@ -2726,16 +2805,34 @@ detect_boot_device() {
 	if [ -n "$mounted_boot_dev" ] && ls -d /boot/grub* >/dev/null 2>&1; then
 		CONFIG_BOOT_DEV="$mounted_boot_dev"
 		DEBUG "Using already-mounted /boot device as CONFIG_BOOT_DEV=$CONFIG_BOOT_DEV"
+		# Keep the normal module measurements when USB works. A loader
+		# failure has already been reported and this mount needs no scan.
+		enable_boot_usb_storage || :
 		return 0
+	fi
+	if [[ ${CONFIG_BOOT_USB_STORAGE:-n} == y ]]; then
+		if enable_boot_usb_storage --load-only; then
+			poll_usb=y
+			remaining=8
+		elif [[ ${1:-} != --normal-boot ]]; then
+			# Signing and configuration callers retain their loader failure.
+			return 1
+		fi
 	fi
 	# unmount /boot to be safe
 	cd / && umount /boot 2>/dev/null
 
-	# check $CONFIG_BOOT_DEV if set/valid
-	if [ -e "$CONFIG_BOOT_DEV" ] && mount_possible_boot_device "$CONFIG_BOOT_DEV"; then
-		# CONFIG_BOOT_DEV is valid device and contains an installed OS
-		return 0
-	fi
+	# Give the configured device first use of the shared polling budget. An
+	# enumerated USB disk may still have zero capacity or fail its first mount.
+	while [[ -n ${CONFIG_BOOT_DEV:-} ]]; do
+		if try_boot_device "$CONFIG_BOOT_DEV" device_probes "$remaining"; then
+			return 0
+		elif [[ $? != 2 ]] || ((remaining == 0)); then
+			break
+		fi
+		sleep 1
+		remaining=$((remaining - 1))
+	done
 
 	# generate list of possible boot devices
 	fdisk -l 2>/dev/null | grep "Disk /dev/" | cut -f2 -d " " | cut -f1 -d ":" >/tmp/disklist
@@ -2751,16 +2848,20 @@ detect_boot_device() {
 		fi
 		for partition in "${partitions[@]}"; do
 			partition_dev=/dev/"$(basename "$partition")"
-			# No sense trying something we already tried above
-			if [ "$partition_dev" = "$CONFIG_BOOT_DEV" ]; then
-				continue
-			fi
-			# If this is a reasonable boot device, select it and finish
-			if mount_possible_boot_device "$partition_dev"; then
-				CONFIG_BOOT_DEV="$partition_dev"
-				return 0
-			fi
+			try_boot_device "$partition_dev" device_probes "$remaining" && return 0
 		done
+	done
+
+	# fdisk can omit a visible USB partition. Check the USB list at once,
+	# even if waiting for the configured path used the full budget.
+	while [[ $poll_usb == y ]]; do
+		for partition_dev in $(list_usb_storage); do
+			try_boot_device "$partition_dev" device_probes "$remaining" && return 0
+		done
+		((remaining > 0)) || break
+		sleep 1
+		remaining=$((remaining - 1))
+		try_boot_device "$CONFIG_BOOT_DEV" device_probes "$remaining" && return 0
 	done
 
 	# no valid boot device found

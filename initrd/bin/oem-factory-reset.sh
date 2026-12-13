@@ -160,6 +160,20 @@ whiptail_error_die() {
 
 mount_boot() {
 	TRACE_FUNC
+	# The early OEM shortcut runs before normal boot discovery. Only inspect
+	# the configured USB partition when deciding whether it has prior trust.
+	if [[ -n ${oem_usb_boot:-} ]]; then
+		local mounted_boot
+		mounted_boot=$(oem_boot_source) ||
+			whiptail_error_die "Unable to identify the filesystem mounted on /boot."
+		if [[ -z $mounted_boot ]]; then
+			enable_boot_usb_storage "$oem_usb_boot" && [[ -e $oem_usb_boot ]] &&
+				mount -o ro "$oem_usb_boot" /boot ||
+				whiptail_error_die "Unable to mount $oem_usb_boot. Connect and unlock the configured boot drive, then retry."
+		fi
+		require_oem_boot_mount
+		return 0
+	fi
 	# Mount local disk if it is not already mounted.
 	# Added so that 'o' can be typed early at boot to enter directly into OEM Factory Reset
 	if ! grep -q /boot /proc/mounts; then
@@ -167,6 +181,74 @@ mount_boot() {
 		if [ -e "$CONFIG_BOOT_DEV" ]; then
 			mount -o ro $CONFIG_BOOT_DEV /boot || DIE "Failed to mount $CONFIG_BOOT_DEV. Please change boot device under Configuration > Boot Device"
 		fi
+	fi
+}
+
+oem_boot_source() {
+	awk '$2=="/boot" {print $1}' /proc/mounts
+}
+
+oem_boot_mount_readable() {
+	local mounted_boot
+	mounted_boot=$(oem_boot_source) &&
+		[[ -n $mounted_boot && $mounted_boot -ef $oem_usb_boot ]] &&
+		ls -A /boot >/dev/null
+}
+
+require_oem_boot_mount() {
+	oem_boot_mount_readable ||
+		whiptail_error_die "Expected a readable $oem_usb_boot mounted on /boot. Check the configured boot drive."
+}
+
+# Capture the original mount's security flags by fd, even if /boot is covered.
+oem_boot_fd_restrictions() {
+	local source options flag
+	read -r source options < <(awk '
+		NR == FNR { if ($1 == "mnt_id:") id = $2; next }
+		$1 == id && $5 == "/boot" {
+			for (i = 7; i <= NF; i++) if ($i == "-") { print $(i + 2), $6; exit }
+		}
+	' "$1" /proc/self/mountinfo) || return 1
+	[[ -n $options && $source -ef $oem_usb_boot ]] || return 1
+	for flag in noexec nodev nosuid; do
+		case ",$options," in *",$flag,"*) printf ',%s' "$flag" ;; esac
+	done
+}
+
+restore_oem_boot_on_exit() {
+	local pinned=$1 device=$2 restrictions=$3
+	[[ ${oem_writable_boot:-} == "$pinned" ]] || return 0
+	# The public mount may have changed. Use the same open directory and
+	# flags, including when a fatal signature check sends TERM to this shell.
+	busybox mount -o "remount,ro$restrictions" "$device" "$pinned" || {
+		WARN "Unable to restore $device to read-only."
+		return 1
+	}
+	unset oem_writable_boot
+}
+
+remount_oem_boot() {
+	local mode=$1 pinned=$2 restrictions=$3
+	local -a mount_flags=()
+	if [[ $mode == rw ]]; then
+		# Require writes for signing. BusyBox may otherwise retry read-only.
+		mount_flags=(-w)
+		require_oem_boot_mount
+		[[ $pinned -ef /boot ]] || whiptail_error_die "The boot mount changed before signing."
+		at_exit restore_oem_boot_on_exit "$pinned" "$oem_usb_boot" "$restrictions"
+		oem_writable_boot=$pinned
+	fi
+	# BusyBox passes this fd path to the kernel. Resolving it to /boot
+	# first could remount a replacement filesystem on the error path.
+	busybox mount "${mount_flags[@]}" -o "remount,$mode$restrictions" "$oem_usb_boot" "$pinned" ||
+		whiptail_error_die "Unable to remount $oem_usb_boot $mode."
+	[[ $mode != ro ]] || unset oem_writable_boot
+	if [[ ! $pinned -ef /boot ]] || ! oem_boot_mount_readable; then
+		if [[ $mode == rw ]]; then
+			restore_oem_boot_on_exit "$pinned" "$oem_usb_boot" "$restrictions" ||
+				whiptail_error_die "Boot mount validation failed and $oem_usb_boot could not be restored to read-only."
+		fi
+		whiptail_error_die "The boot mount changed or became unreadable while preparing to sign."
 	fi
 }
 
@@ -634,20 +716,29 @@ gpg_key_change_pin() {
 generate_checksums() {
 	TRACE_FUNC
 
+	local boot_dir=/boot boot_fd proc_dir="/proc/$BASHPID" boot_restrictions
 	# ensure /boot mounted
-	if ! grep -q /boot /proc/mounts; then
+	if [[ -n $oem_usb_boot ]]; then
+		# Pin the directory for all signature operations, including child
+		# processes. A later mount over /boot must not redirect writes.
+		exec {boot_fd}</boot || whiptail_error_die "Unable to open /boot."
+		boot_restrictions=$(oem_boot_fd_restrictions "$proc_dir/fdinfo/$boot_fd") ||
+			whiptail_error_die "The opened boot mount does not match $oem_usb_boot."
+		boot_dir="$proc_dir/fd/$boot_fd/."
+		remount_oem_boot rw "$boot_dir" "$boot_restrictions"
+	elif ! grep -q /boot /proc/mounts; then
 		mount -o rw /boot || whiptail_error_die "Unable to mount /boot"
 	else
 		mount -o remount,rw /boot || whiptail_error_die "Unable to mount /boot"
 	fi
 
 	#Check if previous LUKS TPM Disk Unlock Key was set
-	if [ -e /boot/kexec_key_devices.txt ]; then
+	if [ -e "$boot_dir"/kexec_key_devices.txt ]; then
 		TPM_DISK_ENCRYPTION_KEY_SET=1
 	fi
 
 	# clear any existing checksums/signatures
-	rm /boot/kexec* 2>/dev/null
+	rm "$boot_dir"/kexec* 2>/dev/null
 
 	# create Heads TPM counter
 	if [ "$CONFIG_TPM" = "y" ]; then
@@ -670,20 +761,20 @@ generate_checksums() {
 				whiptail_error_die "TPM counter increment did not produce counter state for rollback file"
 
 			# create rollback file
-			sha256sum /tmp/counter-"$TPM_COUNTER" >/boot/kexec_rollback.txt 2>/dev/null ||
+			sha256sum /tmp/counter-"$TPM_COUNTER" >"$boot_dir"/kexec_rollback.txt 2>/dev/null ||
 				whiptail_error_die "Unable to create rollback file"
 		fi
 
 		# If HOTP is enabled from board config, create HOTP counter
 		if [ -x /bin/hotp_verification ]; then
 			## needs to exist for initial call to unseal-hotp.sh
-			echo "0" >/boot/kexec_hotp_counter
+			echo "0" >"$boot_dir"/kexec_hotp_counter
 		fi
 	fi
 
 	# set default boot option only if no LUKS TPM Disk Unlock Key previously set
 	if [ -z "$TPM_DISK_ENCRYPTION_KEY_SET" ]; then
-		set_default_boot_option
+		set_default_boot_option "$boot_dir"
 	fi
 
 	STATUS "Generating /boot file hashes"
@@ -695,11 +786,11 @@ generate_checksums() {
 	# stale path would be silently masked by print_tree returning 0.
 	(
 		hash_pipeline_exit=0
-		cd /boot
+		cd "$boot_dir"
 		find ./ -type f ! -path './kexec*' -print0 |
-			xargs -0 sha256sum >/boot/kexec_hashes.txt 2>/dev/null ||
+			xargs -0 sha256sum >"$boot_dir"/kexec_hashes.txt 2>/dev/null ||
 			hash_pipeline_exit=$?
-		print_tree >/boot/kexec_tree.txt
+		print_tree >"$boot_dir"/kexec_tree.txt
 		exit $hash_pipeline_exit
 	)
 	if [ $? -ne 0 ]; then
@@ -710,7 +801,7 @@ generate_checksums() {
 	# Collect relative basenames so sha256sum output is path-independent and
 	# matches what check_config produces when verifying (also uses cd+relative).
 	param_files=()
-	for f in /boot/kexec*.txt; do
+	for f in "$boot_dir"/kexec*.txt; do
 		[ -e "$f" ] || continue
 		param_files+=("$(basename "$f")")
 	done
@@ -728,15 +819,15 @@ generate_checksums() {
 	DEBUG "oem-factory-reset.sh: signing with USER_PIN='$USER_PIN' (length=${#USER_PIN})"
 	TRACE_FUNC
 
-	if (cd /boot && sha256sum "${param_files[@]}") 2>/dev/null | gpg --detach-sign \
+	if (cd "$boot_dir" && sha256sum "${param_files[@]}") 2>/dev/null | gpg --detach-sign \
 		--pinentry-mode loopback \
 		--passphrase-file <(echo -n "$USER_PIN") \
 		--digest-algo SHA256 \
 		-a \
-		>/boot/kexec.sig 2>/tmp/error; then
+		>"$boot_dir"/kexec.sig 2>/tmp/error; then
 		DEBUG "oem-factory-reset.sh: signing succeeded, running check_config /boot"
 		# successful - update the validated params
-		if ! check_config /boot >/dev/null 2>/tmp/error; then
+		if ! check_config "$boot_dir" >/dev/null 2>/tmp/error; then
 			cat /tmp/error
 			ret=1
 		else
@@ -750,7 +841,12 @@ generate_checksums() {
 	fi
 
 	# done writing to /boot, switch back to RO
-	mount -o ro,remount /boot
+	if [[ -n $oem_usb_boot ]]; then
+		remount_oem_boot ro "$boot_dir" "$boot_restrictions"
+		exec {boot_fd}<&-
+	else
+		mount -o ro,remount /boot
+	fi
 
 	if [ $ret = 1 ]; then
 		ERROR=$(tail -n 1 /tmp/error | fold -s)
@@ -762,23 +858,24 @@ generate_checksums() {
 
 set_default_boot_option() {
 	TRACE_FUNC
+	local boot_dir=$1
 
 	option_file="/tmp/kexec_options.txt"
 	tmp_menu_file="/tmp/kexec/kexec_menu.txt"
-	hash_file="/boot/kexec_default_hashes.txt"
+	hash_file="$boot_dir/kexec_default_hashes.txt"
 
 	mkdir -p /tmp/kexec/
 	rm $option_file 2>/dev/null
 	# parse boot options from grub.cfg
-	for i in $(find /boot -name "grub.cfg"); do
-		kexec-parse-boot.sh "/boot" "$i" >>$option_file
+	for i in $(find "$boot_dir" -name "grub.cfg"); do
+		kexec-parse-boot.sh "$boot_dir" "$i" >>$option_file
 	done
 	# FC29/30+ may use BLS format grub config files
 	# https://fedoraproject.org/wiki/Changes/BootLoaderSpecByDefault
 	# only parse these if $option_file is still empty
-	if [ ! -s $option_file ] && [ -d "/boot/loader/entries" ]; then
-		for i in $(find /boot -name "grub.cfg"); do
-			kexec-parse-bls.sh "/boot" "$i" "/boot/loader/entries" >>$option_file
+	if [ ! -s $option_file ] && [ -d "$boot_dir/loader/entries" ]; then
+		for i in $(find "$boot_dir" -name "grub.cfg"); do
+			kexec-parse-bls.sh "$boot_dir" "$i" "$boot_dir/loader/entries" "/boot" >>$option_file
 		done
 	fi
 	[ ! -s $option_file ] &&
@@ -791,16 +888,16 @@ set_default_boot_option() {
 	entry=$(head -n 1 $tmp_menu_file | tail -1)
 
 	# clear existing default configs
-	rm "/boot/kexec_default.*.txt" 2>/dev/null
+	rm "$boot_dir/kexec_default.*.txt" 2>/dev/null
 
 	# get correct index for entry
 	index=$(grep -n "$entry" $option_file | cut -f1 -d ':')
 
 	# write new config
-	echo "$entry" >/boot/kexec_default.$index.txt
+	echo "$entry" >"$boot_dir/kexec_default.$index.txt"
 
 	# validate boot option
-	(cd /boot && /bin/kexec-boot.sh -b "/boot" -e "$entry" -f |
+	(cd "$boot_dir" && /bin/kexec-boot.sh -b "$boot_dir" -e "$entry" -f |
 		xargs sha256sum >$hash_file 2>/dev/null) ||
 		whiptail_error_die "Failed to create hashes of boot files"
 
@@ -903,6 +1000,10 @@ $TPM_STR
 fi
 
 #Make sure /boot is mounted if board config defines default
+oem_usb_boot=
+if [[ ${CONFIG_BOOT_USB_STORAGE:-n} == y ]]; then
+	oem_usb_boot=${CONFIG_BOOT_DEV:-}
+fi
 mount_boot
 # Show integrity report only when prior Heads trust metadata exists and it
 # has not already been shown to the user (e.g. when called from the report menu).
@@ -1168,7 +1269,23 @@ if [ "$GPG_GEN_KEY_IN_MEMORY" = "n" -o "$GPG_GEN_KEY_IN_MEMORY_COPY_TO_SMARTCARD
 	fi
 fi
 
-assert_signable
+STATUS "Detecting and setting boot device"
+if [[ -n $oem_usb_boot ]]; then
+	mount_boot
+	if ls -d /boot/grub* >/dev/null 2>&1; then
+		# Normal discovery may select another OS. Validate only the mounted tree.
+		require_oem_boot_mount
+		assert_mounted_boot_signable || whiptail_error_die "Unable to check boot files on $oem_usb_boot."
+	else
+		WARN "No boot tree on $oem_usb_boot; skipping boot configuration and signing."
+		SKIP_BOOT="y"
+	fi
+elif ! assert_signable; then
+	SKIP_BOOT="y"
+fi
+if [[ $SKIP_BOOT == n ]]; then
+	STATUS_OK "Boot device set to $CONFIG_BOOT_DEV"
+fi
 
 # Action time...
 
@@ -1178,16 +1295,12 @@ release_scdaemon
 # clear local keyring
 rm -rf /.gnupg/*.kbx /.gnupg/*.gpg >/dev/null 2>&1 || true
 
-# detect and set /boot device
-STATUS "Detecting and setting boot device"
-if ! detect_boot_device; then
-	SKIP_BOOT="y"
-else
-	STATUS_OK "Boot device set to $CONFIG_BOOT_DEV"
-fi
-
 # update configs
 if [[ "$SKIP_BOOT" == "n" ]]; then
+	if [[ -n $oem_usb_boot ]]; then
+		require_oem_boot_mount
+		CONFIG_BOOT_DEV=$oem_usb_boot
+	fi
 	replace_config /etc/config.user "CONFIG_BOOT_DEV" "$CONFIG_BOOT_DEV"
 	combine_configs
 fi

@@ -1,0 +1,182 @@
+{
+  "schema": 1,
+  "release": "V56 maintenance R6",
+  "date_utc": "2026-12-05",
+  "files": [
+    {
+      "path": "README.md",
+      "bytes": 30211,
+      "sha256": "e90b565770961d97773c2336e3e7a048b34a22e731e0e2007ad6580d590e24fd"
+    },
+    {
+      "path": "baseline-profiles.json",
+      "bytes": 3073,
+      "sha256": "051dbf9c8d9fc9e99c1530b0552de3f98b1298c4cfff3690c397f758d21f3ca6"
+    },
+    {
+      "path": "datashur/99-datashur-maint.conf",
+      "bytes": 947,
+      "sha256": "3fec67911998f8fc193304c90abe79f83a96c556776e15fc043c52db27c7e11c"
+    },
+    {
+      "path": "datashur/common.sh",
+      "bytes": 19908,
+      "sha256": "7a475afb02b3ed0917810386639147cf2f0e4e69a1d1b5b082ccb040601b4450"
+    },
+    {
+      "path": "datashur/datashur-maint",
+      "bytes": 12791,
+      "sha256": "e99468d2dd21af85c2f8abc7b968c1ade0bc17bf63e73b3bad070f95ffba4e4b"
+    },
+    {
+      "path": "datashur/module-setup.sh",
+      "bytes": 1388,
+      "sha256": "fd8a065f69f48ad80a2b394fd5f276554e3c2171f7040844c03b489cc22eec3f"
+    },
+    {
+      "path": "exitrd-r6.py",
+      "bytes": 166874,
+      "sha256": "f75bf728f9b2374300a03a910c05e71387c13514fdc81aafbe4178c030677c56"
+    },
+    {
+      "path": "exitrd/98-v56-exitrd.conf",
+      "bytes": 117,
+      "sha256": "5719ca094525271650291083878270e8f7fa04d2efafa4c7de81e34fee30840f"
+    },
+    {
+      "path": "exitrd/candidate-verify.py",
+      "bytes": 39912,
+      "sha256": "8cff99c547c6151c52d42a0e40eb455386d45824d28d9e7ca90e386504449b59"
+    },
+    {
+      "path": "exitrd/header-verify.sh",
+      "bytes": 2192,
+      "sha256": "a27b5d98712cc4ea8c2f1e82bcd1785ebeca9941bb59c316c95489badcd9ddf1"
+    },
+    {
+      "path": "exitrd/module-setup.sh",
+      "bytes": 9102,
+      "sha256": "35dfcc37622b185d308e5d1f4a6cb5cb6b5b11095daa9a8df18cb3d80ff06c25"
+    },
+    {
+      "path": "exitrd/payload-builder.py",
+      "bytes": 42500,
+      "sha256": "9e4774cb2ee64e81df47ae46211d69357aba47c19247e08862595d506d1d852e"
+    },
+    {
+      "path": "exitrd/stage-exitrd.sh",
+      "bytes": 16281,
+      "sha256": "6adce276d7bcc1cc13946196a5b17f349abee1ae7447e604f900cfcf6fda87d6"
+    },
+    {
+      "path": "exitrd/tests/test_boot_hook.py",
+      "bytes": 54049,
+      "sha256": "3c5f508af841f3f46367f99e63e260862d0e9ab1dfe6cca038f9ce88ecf86c68"
+    },
+    {
+      "path": "exitrd/tests/test_candidate_verify.py",
+      "bytes": 68452,
+      "sha256": "a2af0b8b5d42dc6f294c00851ed2d642371350ad964d461a6b745d0aed059c72"
+    },
+    {
+      "path": "exitrd/tests/test_cpio_interop.py",
+      "bytes": 3991,
+      "sha256": "0360f97fb65ba8e09fac8ac31235a6d005a715369c2026b01c8b9fd01893ed9a"
+    },
+    {
+      "path": "exitrd/tests/test_module_failure.py",
+      "bytes": 19862,
+      "sha256": "fd0083a69ac42501f3432235ce8782ee3af5c54574b89ea84129cd0fd378a690"
+    },
+    {
+      "path": "exitrd/tests/test_payload_builder.py",
+      "bytes": 47074,
+      "sha256": "d7799f394353fb853b462da35078678fac185e7a2d22d85679e9f8b7583387bf"
+    },
+    {
+      "path": "historical-r6-common.sh",
+      "bytes": 6339,
+      "sha256": "c06ba33328f0cfb378735597a43b0ec259c0c36425ca776072f476a9e91b63f1"
+    },
+    {
+      "path": "integrate.py",
+      "bytes": 50977,
+      "sha256": "1270e978948071d65737b5b244870613cf0f8bf27655e958832a7ba8cb2cf316"
+    },
+    {
+      "path": "local-update.py",
+      "bytes": 43135,
+      "sha256": "daa7334d6be2f33fe74fa8c294c5e0503f79d970117a16d357c24ba2403af366"
+    },
+    {
+      "path": "make-delivery.py",
+      "bytes": 2133,
+      "sha256": "2d92ed85e270dfddd69a2c8174edc0a443be7f9c987e15fd455637db16474150"
+    },
+    {
+      "path": "make-local-delivery.py",
+      "bytes": 2802,
+      "sha256": "f09506de524be857af1f55c2e38a1a3072ca74718c676357465a1961a2998344"
+    },
+    {
+      "path": "tests/fork_fixture.py",
+      "bytes": 17412,
+      "sha256": "e04bf90b0a4a1c8a99ae411448327531dff3d649093342b6bdb8d905646a986b"
+    },
+    {
+      "path": "tests/test_datashur_cli.py",
+      "bytes": 107862,
+      "sha256": "550d3d5e6e05a9f22539bc62438b6e9cef9a1dd5e4350e5a47eb6156c5a5c0c8"
+    },
+    {
+      "path": "tests/test_datashur_config.py",
+      "bytes": 2145,
+      "sha256": "b8b740942cb013564da49aad2b1e243d06c4e023933fbed64a52bd332ea6de5e"
+    },
+    {
+      "path": "tests/test_delivery.py",
+      "bytes": 6734,
+      "sha256": "d1afa14e218ec810fbbb6078c8f8828d7662c963c488073f43a03228dc36cbc3"
+    },
+    {
+      "path": "tests/test_guarded_cleanup.py",
+      "bytes": 17783,
+      "sha256": "69a5374acb4bbaaded104f526f881376a1721525d0e48cde0ef127495f2da2c8"
+    },
+    {
+      "path": "tests/test_integration.py",
+      "bytes": 95354,
+      "sha256": "f68ea231f60beae88be79ce73d8107d46ff62358b275a839d2530668de60ccb4"
+    },
+    {
+      "path": "tests/test_local_update.py",
+      "bytes": 130398,
+      "sha256": "3ba59a88d74382e28f5f184046f4fc3d296f05dcb314bf678b9a06cbb01099e1"
+    },
+    {
+      "path": "tests/test_profiles.py",
+      "bytes": 17136,
+      "sha256": "bf96158e71da86c01305c0fe5563d2567cb12cc6fe5cbfd09bd1d8bebd3e0d77"
+    },
+    {
+      "path": "tests/test_publication.py",
+      "bytes": 16302,
+      "sha256": "ead006a8d3d430700d9c22bf55f1be579676a66119f57b93dc21b01514f68efe"
+    },
+    {
+      "path": "tests/test_query_cleanup.py",
+      "bytes": 42976,
+      "sha256": "6e875ef18aac85439180e70cf44f397014b080b6f1a00634123d3bd8119b4dbf"
+    },
+    {
+      "path": "tests/test_sigchld.py",
+      "bytes": 4538,
+      "sha256": "b003830ed006a3653093fff92f86b517458faa4522fd5727f25d54fdf0ba5ff3"
+    },
+    {
+      "path": "v56-maint-r6.py",
+      "bytes": 258789,
+      "sha256": "1b06bcf912c67154acf49d4842d7d72675826f0c77ecd5f4f63561984bf51bc0"
+    }
+  ]
+}

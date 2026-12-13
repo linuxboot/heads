@@ -190,6 +190,19 @@ if [ "$cmdline_len" -gt 2047 ]; then
 	WARN "Report to ISO distributor: duplicate options waste command line space."
 fi
 
+pause_for_usb=n
+if [[ ${CONFIG_BOOT_USB_REMOVE_PAUSE:-n} == y && ${CONFIG_BOOT_USB_STORAGE:-n} == y &&
+      $kexectype == xen && $bootdir == /boot ]]; then
+	# Inspect the mounted filesystem, since discovery can fall back to an internal disk.
+	boot_id=$(awk '$5 == "/boot" { id = $3; n++ } END { if (n == 1) print id; else exit 1 }' /proc/self/mountinfo) ||
+		DIE "Cannot identify the mounted /boot for the USB removal pause"
+	[[ -d /sys/dev/block/$boot_id ]] ||
+		DIE "Cannot identify the block device for /boot"
+	boot_path=$(readlink -f "/sys/dev/block/$boot_id") ||
+		DIE "Cannot resolve the block device for /boot"
+	[[ $boot_path != */usb[0-9]*/* ]] || pause_for_usb=y
+fi
+
 STATUS "Loading the new kernel"
 DEBUG "kexec command: $kexeccmd"
 DO_WITH_DEBUG eval "$kexeccmd" \
@@ -217,5 +230,42 @@ if [ "$CONFIG_BRAND_NAME" = "Heads" ]; then
 	qrenc "https://opencollective.com/insurgo"
 else
 	STATUS_OK "$CONFIG_BRAND_NAME firmware job done - starting your OS"
+fi
+
+if [[ $pause_for_usb == y ]]; then
+	confirm_usb_removal() {
+		local reply
+		[[ -t 0 ]] || return 1
+		# Discard keys queued while loading Xen before asking for a fresh Enter.
+		while IFS= read -r -t 0.01 -n 1 reply; do :; done
+		printf '\n/boot is unmounted. Remove the USB boot drive, then press Enter to start Xen.\n' || return 1
+		while IFS= read -r reply; do
+			[[ -z $reply ]] && return 0
+		done
+		return 1
+	}
+
+	usb_kernel_pending=y
+	unload_usb_kernel() {
+		usb_kernel_pending=n
+		kexec -u || WARN "Could not unload the staged kernel"
+	}
+	unload_pending_usb_kernel() {
+		if [[ $usb_kernel_pending == y ]]; then
+			unload_usb_kernel || :
+		fi
+	}
+	# A successful exec replaces the shell without running its EXIT handlers.
+	at_exit unload_pending_usb_kernel
+
+	if ! cd / || ! umount /boot; then
+		unload_usb_kernel
+		DIE "Could not unmount /boot. Leave the USB drive connected."
+	fi
+	console=${HEADS_TTY:-/dev/console}
+	if ! confirm_usb_removal <"$console" >"$console"; then
+		unload_usb_kernel
+		DIE "USB removal was not confirmed. Boot stopped."
+	fi
 fi
 exec kexec -e

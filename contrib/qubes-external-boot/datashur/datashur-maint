@@ -1,0 +1,281 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+. /usr/local/lib/datashur-maint/common.sh
+
+verify_image() (
+    set -o pipefail
+    local ds_image="$DS_RAM/prova-$1.img"
+    ds_fresh_header || return
+    [[ -f $ds_image && ! -L $ds_image ]] || { ds_error 'RAM candidate image is missing.'; return 1; }
+    ds_existing_image_private "$ds_image" || {
+        ds_error 'The RAM candidate must be a private root-owned file with a single link.'; return 1;
+    }
+    # lsinitrd also extracts members from a PE image's embedded initramfs.
+    local ds_magic
+    ds_magic=$(od -An -tx1 -N6 -- "$ds_image") || return
+    ds_magic=${ds_magic//[[:space:]]/}
+    [[ $ds_magic != 4d5a* ]] || { ds_error 'Expected a standalone initramfs, found a UEFI image.'; return 1; }
+    # dracut 103 dispatches raw CRC (070702) to xzcat. Enable pass-through
+    # only for this exact main archive, after an optional early newc (070701).
+    unset XZ_DEFAULTS XZ_OPT || return
+    if [[ $ds_magic == 303730373031 && -x /usr/lib/dracut/skipcpio ]]; then
+        # Drain the probe once so pipefail preserves genuine skipcpio errors.
+        ds_magic=$(/usr/lib/dracut/skipcpio "$ds_image" | { od -An -tx1 -N6 && cat >/dev/null; }) || return
+        ds_magic=${ds_magic//[[:space:]]/}
+    fi
+    if [[ $ds_magic == 303730373032 ]]; then export XZ_DEFAULTS=--force; fi
+    # lsinitrd creates its private work directory under this verified mount.
+    export TMPDIR="$DS_RAM"
+    local ds_file
+    for ds_file in crypttab-verifica crypttab-attesa moduli-verifica; do
+        ds_plain_entry "$DS_RAM/$ds_file" -f || { ds_error "Invalid verification file: $ds_file"; return 1; }
+    done
+    lsinitrd -f luks/header.img "$ds_image" | cmp -s "$DS_RAM/header.img" - || {
+        ds_error 'Cannot verify the candidate header against the original.'; return 1;
+    }
+    lsinitrd -f etc/crypttab "$ds_image" > "$DS_RAM/crypttab-verifica" || return
+    ds_image_crypttab > "$DS_RAM/crypttab-attesa" || return
+    cmp -s "$DS_RAM/crypttab-attesa" "$DS_RAM/crypttab-verifica" || {
+        ds_error 'The candidate crypttab is incorrect.'; return 1;
+    }
+    lsinitrd -f usr/lib/dracut/modules.txt "$ds_image" > "$DS_RAM/moduli-verifica" || return
+    local ds_module
+    for ds_module in crypt systemd-cryptsetup i18n qubes-pciback datashur-maint; do
+        grep -qx "$ds_module" "$DS_RAM/moduli-verifica" || {
+            ds_error "Required module missing: $ds_module"; return 1;
+        }
+    done
+    if grep -qx v56-exitrd "$DS_RAM/moduli-verifica"; then
+        return 0  # Activation requires a separate full exitrd receipt.
+    else
+        [[ $? == 1 ]] || return 1
+    fi
+    if [[ ${2:-} == activate ]]; then
+        ds_error "Candidate is missing the v56-exitrd module. After installing it, run datashur-maint candidate $1, then run from the delivery directory: python3 -I ./exitrd-r6.py verify $1"
+        return 1
+    fi
+    local ds_required ds_verifier=/usr/local/lib/v56-exitrd/candidate-verify.py
+    case $ds_magic in
+        303730373032|02214c18*) ds_required=yes ;;  # Raw CRC or legacy LZ4.
+        1f8b*|425a68*|fd377a585a00|28b52ffd*|5d00*) ds_required=no ;;
+        *) return 0 ;;
+    esac
+    if [[ ! -e $ds_verifier && ! -L $ds_verifier ]]; then
+        [[ $ds_required == no ]] && return 0
+        ds_error 'This header-only format requires the current exitrd inventory verifier.'
+        return 1
+    fi
+    # common.sh already lives under /usr/local/lib. Check the optional
+    # sibling directory and file before running its code as root.
+    local ds_node ds_meta
+    [[ -f $ds_verifier ]] || { ds_error 'Invalid inventory verifier.'; return 1; }
+    for ds_node in "${ds_verifier%/*}" "$ds_verifier"; do
+        ds_meta=$(stat -c '%u:%a' -- "$ds_node") || return
+        [[ ! -L $ds_node && ${ds_meta%%:*} == "$EUID" ]] &&
+            (( (8#${ds_meta#*:} & 022) == 0 )) || {
+                ds_error 'Untrusted inventory verifier or parent directory.'; return 1;
+            }
+    done
+    /usr/bin/python3 -I "$ds_verifier" --header-inventory --kernel "$1" --image "$ds_image" >/dev/null || {
+        ds_error 'Header-only inventory verification failed. Check the candidate and the installed verifier version.'
+        return 1
+    }
+)
+
+check_exitrd_report() {
+    /usr/bin/python3 -I - "$DS_RAM" "$1" "$2" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+workspace, kernel, expected_hash = sys.argv[1:]
+workspace = Path(workspace)
+report = workspace / f'exitrd-checked-{kernel}.json'
+
+try:
+    fd = os.open(report, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022):
+            raise ValueError
+        raw = stream.read(4097)
+    if len(raw) > 4096:
+        raise ValueError
+    result = json.loads(raw)
+    entries, payload = result['payload_entries'], result['payload_sha256']
+    if type(entries) is not int or entries < 1 or not re.fullmatch('[a-f0-9]{64}', payload):
+        raise ValueError
+    # Only the verifier's canonical report for this kernel can authorize activation.
+    recorded_hash = result['image_sha256']
+    if not re.fullmatch('[a-f0-9]{64}', recorded_hash):
+        raise ValueError
+    expected = dict(schema=1, status='verified', verification='static-only', kernel=kernel,
+                    image_sha256=recorded_hash, payload_entries=entries, payload_sha256=payload)
+    if raw != (json.dumps(expected, indent=2, sort_keys=True) + '\n').encode():
+        raise ValueError
+except FileNotFoundError:
+    sys.exit(f'DATASHUR: exitrd report missing. Before activation, run from the delivery directory: python3 -I ./exitrd-r6.py verify {kernel}')
+except (OSError, ValueError, TypeError, KeyError, RecursionError):
+    sys.exit(f'DATASHUR: inspect the unreadable, unsafe or unrecognized exitrd report at {report} before retrying.')
+
+if recorded_hash != expected_hash:
+    sys.exit(f'DATASHUR: the exitrd report is for a different image. Before activation, run from the delivery directory: python3 -I ./exitrd-r6.py verify {kernel}')
+PY
+}
+
+ds_host
+# Keep one lock file outside the workspace, including across prepare/finish.
+# Do not remove it: all invocations must lock the same inode.
+ds_lock=/run/datashur-maint.lock
+ds_init_lock "$ds_lock" || exit 1
+exec {ds_lock_fd}>>"$ds_lock"
+ds_lock_mode "$ds_lock_fd" || exit 1
+flock -n "$ds_lock_fd" || {
+    ds_error 'Another datashur-maint operation is already running.'; exit 1;
+}
+ds_private_lock "$ds_lock_fd" || exit 1
+# Dracut may reuse this actual inherited lock description after verifying it.
+export DS_LOCK_FD=$ds_lock_fd
+case "${1:-}" in
+    prepare)
+        [[ $# == 2 ]] || { ds_error 'Usage: datashur-maint prepare /dev/xvdi'; exit 1; }
+        ds_boot
+        ds_swap
+        ds_crypttab
+        ds_device=$(readlink -e -- "$2")
+        ds_header_device "$ds_device"
+        [[ $(findmnt -nr -T /run -o FSTYPE) == tmpfs ]] || {
+            ds_error '/run must be tmpfs.'; exit 1;
+        }
+        [[ ! -L $DS_RAM ]] || { ds_error 'Invalid RAM workspace path.'; exit 1; }
+        if ! mountpoint -q "$DS_RAM"; then
+            install -d -m 700 "$DS_RAM"
+            [[ -z $(find "$DS_RAM" -mindepth 1 -maxdepth 1 -print -quit) ]] || {
+                ds_error 'RAM workspace is not mounted but is not empty: stop and check.'; exit 1;
+            }
+            mount -t tmpfs -o size=1G,noswap,mode=0700,nosuid,nodev tmpfs "$DS_RAM"
+        fi
+        ds_ram
+        for ds_file in header.img source-device; do
+            ds_plain_entry "$DS_RAM/$ds_file" -f || { ds_error "Invalid prepare target: $ds_file"; exit 1; }
+        done
+        ds_plain_entry "$DS_RAM/tmp" -d || { ds_error 'Invalid prepare target: tmp'; exit 1; }
+        install -d -m 700 "$DS_RAM/tmp"
+        dd if="$ds_device" of="$DS_RAM/header.img" bs=1M count=32 iflag=fullblock status=none
+        chmod 600 "$DS_RAM/header.img"
+        printf '%s\n' "$ds_device" > "$DS_RAM/source-device"
+        ds_fresh_header
+        printf 'HEADER_READY_IN_RAM\n'
+        ;;
+    candidate)
+        [[ $# -le 2 ]] || exit 1
+        ds_k=${2:-$(uname -r)}
+        ds_boot
+        ds_swap
+        ds_ram
+        ds_crypttab
+        ds_kernel "$ds_k"
+        ds_fresh_header
+        export TMPDIR="$DS_RAM/tmp"
+        if ! ds_plain_entry "$TMPDIR" -d || [[ $(stat -c '%u:%a' -- "$TMPDIR") != "$EUID:700" ]]; then
+            ds_error 'Build scratch must be a private root-owned directory on the maintenance RAM mount.'; exit 1
+        fi
+        ds_candidate="$DS_RAM/prova-$ds_k.img"
+        ds_tmp_output_mount "$ds_candidate" TARGET "$DS_RAM" || {
+            ds_error 'Invalid RAM candidate path: refusing to run dracut.'; exit 1;
+        }
+        if [[ -e $ds_candidate ]] && ! ds_existing_image_private "$ds_candidate"; then
+            ds_error 'Existing RAM candidate must be a private root-owned file with a single link.'; exit 1
+        fi
+        rm -f -- "$DS_RAM/verified-$ds_k.sha256"
+        dracut --force --fstab --no-uefi --force-add v56-exitrd --tmpdir "$TMPDIR" "$ds_candidate" "$ds_k"
+        verify_image "$ds_k"
+        sha256sum "$ds_candidate" > "$DS_RAM/verified-$ds_k.sha256"
+        printf 'CANDIDATE_VERIFIED_IN_RAM\n'
+        ;;
+    activate)
+        [[ $# -le 2 ]] || exit 1
+        ds_k=${2:-$(uname -r)}
+        ds_boot
+        ds_swap
+        ds_ram
+        ds_crypttab
+        ds_kernel "$ds_k"
+        [[ -f $DS_RAM/verified-$ds_k.sha256 && ! -L $DS_RAM/verified-$ds_k.sha256 ]] || {
+            ds_error 'No verified rebuild found: run candidate.'; exit 1;
+        }
+        read -r ds_expected_hash ds_recorded_image < "$DS_RAM/verified-$ds_k.sha256"
+        [[ $ds_expected_hash =~ ^[a-f0-9]{64}$ &&
+           $ds_recorded_image == "$DS_RAM/prova-$ds_k.img" ]] || {
+            ds_error 'Invalid candidate checksum record: run candidate again.'; exit 1;
+        }
+        printf '%s  %s\n' "$ds_expected_hash" "$ds_recorded_image" | sha256sum --status -c - || {
+            ds_error "Cannot confirm the candidate matches its recorded checksum. Run datashur-maint candidate $ds_k again, then run from the delivery directory: python3 -I ./exitrd-r6.py verify $ds_k"
+            exit 1
+        }
+        verify_image "$ds_k" activate
+        check_exitrd_report "$ds_k" "$ds_expected_hash"
+        # Keep the working directory on the mounted USB. No fallback to the
+        # underlying /boot directory if a normal unmount is attempted.
+        cd /boot
+        exec {ds_boot_directory_fd}< .
+        ds_boot_fd "$ds_boot_directory_fd"
+        ds_destination="initramfs-$ds_k.img"
+        [[ -f $ds_destination && ! -L $ds_destination ]] || {
+            ds_error 'The expected active image is missing: activation stopped.'; exit 1;
+        }
+        ds_new=
+        ds_replaced=no
+        ds_activation_failed() {
+            local ds_status=$1
+            trap - EXIT
+            trap '' HUP INT TERM
+            if [[ $ds_replaced == yes ||
+                  ( $ds_replaced == renaming && ! -e $ds_new ) ]]; then
+                printf 'DATASHUR: image replaced on USB, but durability could not be confirmed.\n' >&2
+            elif [[ -z $ds_new ]]; then
+                # Group cancellation can kill mktemp after creation but before
+                # it reports the name. No image data has been copied yet.
+                printf 'DATASHUR: activation stopped before copying; an empty temporary file may remain on USB.\n' >&2
+            elif rm -f -- "$ds_new"; then
+                printf 'DATASHUR: activation failed; unpublished temporary copy removed.\n' >&2
+            else
+                printf 'DATASHUR: activation failed; could not remove unpublished copy: %s\n' "$ds_new" >&2
+            fi
+            exit "$ds_status"
+        }
+        trap 'ds_activation_failed "$?"' EXIT
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        ds_new=$(mktemp ".datashur-$ds_k.XXXXXX")
+        cat "$DS_RAM/prova-$ds_k.img" > "$ds_new"
+        chmod 600 "$ds_new"
+        cmp -s "$DS_RAM/prova-$ds_k.img" "$ds_new"
+        printf '%s  %s\n' "$ds_expected_hash" "$ds_new" | sha256sum --status -c -
+        sync -f "$ds_new"
+        ds_replaced=renaming
+        mv -fT -- "$ds_new" "$ds_destination"
+        ds_replaced=yes
+        sync -f .
+        trap - EXIT HUP INT TERM
+        printf 'IMAGE_ACTIVE_ON_USB\n'
+        ;;
+    finish)
+        [[ $# == 1 ]] || exit 1
+        ds_ram
+        umount "$DS_RAM"
+        rmdir "$DS_RAM"
+        printf 'RAM_WORKSPACE_UNMOUNTED\n'
+        ;;
+    *)
+        printf 'Usage: datashur-maint prepare DEVICE | candidate [KERNEL] | activate [KERNEL] | finish\n' >&2
+        exit 2
+        ;;
+esac

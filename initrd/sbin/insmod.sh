@@ -8,6 +8,11 @@
 
 TRACE_FUNC
 
+if [[ ${HEADS_INSMOD_NO_PROMPT:-n} == y ]]; then
+	# Optional /boot discovery handles this failure and can use another disk.
+	DIE() { DEBUG "$*"; exit 1; }
+fi
+
 MODULE="$1"; shift
 
 if [ -z "$MODULE_PCR" ]; then

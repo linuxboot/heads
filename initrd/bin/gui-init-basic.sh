@@ -43,10 +43,7 @@ mount_boot()
     option=$(cat /tmp/whiptail)
     case "$option" in 
       b )
-        config-gui.sh boot_device_select
-        if [ $? -eq 0 ]; then
-          # update CONFIG_BOOT_DEV
-          . /tmp/config
+        if run_config_menu boot_device_select; then
           BG_COLOR_MAIN_MENU="normal"
         fi
         ;;
@@ -120,7 +117,7 @@ show_options_menu()
       show_boot_options_menu
       ;;
     c )
-      config-gui.sh
+      run_config_menu
       ;;
     f )
       flash-gui.sh
@@ -201,7 +198,7 @@ if [ "$CONFIG_BASIC_USB_AUTOBOOT" = "y" ] && usb-autoboot.sh; then
   skip_to_menu=true
 fi
 
-if ! detect_boot_device ; then
+if ! detect_boot_device --normal-boot; then
   # can't determine /boot device or no OS installed, 
   # so fall back to interactive selection
   mount_boot

@@ -23,6 +23,10 @@ reset_entry() {
 
 filedir=`dirname $file`
 bootdir="${bootdir%%/}"
+# OEM signing may access the partition through an open directory while
+# the BLS entries still name files under their installed /boot prefix.
+entry_prefix=${4:-$bootdir}
+entry_prefix=${entry_prefix%/}
 bootlen="${#bootdir}"
 appenddir="${filedir:$bootlen}"
 # assumption. grubenv is in same location as config file
@@ -60,6 +64,12 @@ echo_entry() {
 	fi
 }
 
+strip_boot_prefix() {
+	case "$val" in
+		"$entry_prefix"|"$entry_prefix"/*) val=${val#"$entry_prefix"} ;;
+	esac
+}
+
 bls_entry() {
 	# add info to menuentry
 	trimcmd=`echo $line | tr '\t ' ' ' | tr -s ' '`
@@ -70,10 +80,12 @@ bls_entry() {
 			name=$val
 			;;
 		linux*)
-			kernel=${val#"$bootdir"}
+			strip_boot_prefix
+			kernel=$val
 			;;
 		initrd*)
-			initrd=${val#"$bootdir"}
+			strip_boot_prefix
+			initrd=$val
 			;;
 		options)
 			# default is "options $kernelopts"

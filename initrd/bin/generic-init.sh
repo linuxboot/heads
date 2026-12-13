@@ -9,6 +9,8 @@ mount_boot()
 	TRACE_FUNC
 	# Mount local disk if it is not already mounted
 	if ! grep -q /boot /proc/mounts ; then
+		enable_boot_usb_storage "${CONFIG_BOOT_DEV:-}" ||
+			WARN "Unable to enable USB storage. Trying the configured /boot mount."
 		mount -o ro /boot \
 			|| recovery "Unable to mount /boot"
 	fi

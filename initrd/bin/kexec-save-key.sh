@@ -5,7 +5,7 @@
 
 TRACE_FUNC
 set -e -o pipefail
-. /etc/functions.sh
+. /tmp/config
 
 lvm_volume_group=""
 skip_sign="n"
@@ -50,6 +50,8 @@ fi
 if [ -z "$key_devices" ]; then
 	DIE "No devices specified for TPM key insertion"
 fi
+
+require_boot_usb_for_sealing
 
 # try to switch to rw mode
 mount -o rw,remount "$paramsdev"

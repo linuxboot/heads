@@ -23,6 +23,8 @@ Setting any of these at build time sets the default setting.
 | CONFIG_BASIC | 'Basic' mode - no tamper evident boot. |
 | CONFIG_BASIC_NO_AUTOMATIC_DEFAULT | In Basic mode: By default, Basic mode detects the default boot option during boot, so it does not need to be updated when the OS boot options change.  Enabling this setting uses a manually-specified boot option instead. |
 | CONFIG_BASIC_USB_AUTOBOOT | In Basic mode: Causes Heads to boot to a bootable USB flash drive by default if inserted.  Allows headless systems to perform OS recovery using appropriate bootable images designed for network recovery. |
+| CONFIG_BOOT_USB_STORAGE | Load USB controllers and storage drivers before normal `/boot` discovery or selection. Disabled when unset or `n`. This is separate from Basic mode USB autoboot and the live USB/ISO boot path. |
+| CONFIG_BOOT_USB_REMOVE_PAUSE | On a Xen boot from USB, pause so you can unplug the drive before Xen starts. Requires `CONFIG_BOOT_USB_STORAGE=y`. Disabled by default. |
 
 :point_right: TODO: document these:
 
@@ -38,6 +40,64 @@ CONFIG_ROOT_DIRLIST
 CONFIG_USE_BLOB_JAIL
 CONFIG_USER_USB_KEYBOARD
 ```
+
+### USB storage for /boot
+
+For an installed OS whose `/boot` partition is on a USB drive, enable
+**USB storage for /boot** under **Options -> Change configuration settings**,
+then use **Change the /boot device** to select its partition. Connect the drive
+and unlock any hardware encryption before selecting it or starting Heads.
+Save the configuration through the normal menu to keep the setting across
+reboots. Boards can also set `CONFIG_BOOT_USB_STORAGE=y` as a build-time default.
+
+The option uses the existing USB controller and storage loaders. It does not
+enable USB keyboards or select the separate live USB/ISO boot path. Successful
+loading continues through normal boot verification and TPM unsealing.
+It does enable USB storage probing and filesystem parsing during Heads boot,
+so leave it disabled if `/boot` does not need USB storage.
+
+With this option enabled, initial boot-device discovery in the normal and
+Basic GUIs gives the configured partition up to eight one-second waits.
+This includes time spent waiting for its device node, capacity or read-only
+mount to become ready, even if an internal boot disk is already available.
+A valid configured partition is used immediately. If it has no boot tree,
+Heads scans other disks immediately and can use the remaining polls for USB
+partitions that appear later. If loading the optional USB drivers fails,
+the GUIs report the failure and scan the available disks without waiting for
+keyboard input or polling USB.
+Later, **Show OS boot menu** in either GUI tries the selected
+partition immediately. The generic console script waits for the configured
+device when USB setup succeeds. If the optional drivers fail to load, it warns
+and still tries to mount the configured `/boot` read-only. It enters recovery
+if that mount fails.
+
+If your OS can start with the drive unplugged, you can also enable
+**pause to remove USB /boot before Xen** in the same menu. When `/boot` is
+mounted directly from a USB drive, Heads loads Xen, the kernel and the initramfs
+into memory, then unmounts `/boot`. At the prompt, unplug the drive and press
+Enter to start Xen. If the unmount fails, Heads stops and asks you to leave the
+drive connected. An internal `/boot` starts Xen without the prompt.
+
+When you start an OEM reset with USB storage enabled and a `/boot` device
+configured, Heads checks that partition for existing trust metadata before
+proceeding. If the partition cannot be read or a different device is mounted
+on `/boot`, the reset stops. If the configured partition is readable but has
+no boot tree, Heads skips boot configuration and signing. When signing is
+enabled, the reset uses only the configured partition and keeps its directory
+open while it writes the boot hashes and signature. If signing or signature
+verification aborts, Heads attempts to restore that same mount to read-only.
+
+With no configured device, or when opening **Change the /boot device**, the
+loader waits for any USB storage only when it first loads the storage module.
+If the drive is missing, still locked, or appears late, connect and unlock it,
+then retry device selection. Disabling this setting stops automatic loading on
+later scans. Reboot to unload drivers already active in this session.
+
+Module loads are measured into PCR 5, and a saved configuration change affects
+PCR 7. Existing TPM secrets may need resealing after a firmware or configuration
+change. See [TPM sealing policies](tpm.md#sealing-policies). This option does not
+change the OS initramfs, embed a detached LUKS header, or change Qubes USB
+controller assignment; those are separate parts of the OS setup.
 
 ## Build configuration
 
