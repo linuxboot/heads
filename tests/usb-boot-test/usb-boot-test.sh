@@ -1063,8 +1063,15 @@ STUB
 					if IFS= read -r -t 0 <"$(<"$WORK/handoff-tty")"; then
 						printf 'early Enter still queued\n' >> "$TEST_EVENTS"
 					fi
-					printf 'fresh Enter\n' >> "$TEST_EVENTS"
-					printf '\n' >&"$input"
+					# Withhold input briefly. The loader itself must still be
+					# alive and must not have handed off on a queued Enter.
+					command sleep 0.2
+					if ! kill -0 "$(<"$WORK/handoff-pid")" 2>/dev/null ||
+						grep -Fxq 'kexec -e' "$TEST_EVENTS"; then
+						printf 'handoff before fresh Enter\n' >> "$TEST_EVENTS"
+					else
+						printf '\n' >&"$input"
+					fi
 					;;
 				eof) printf '\004' >&"$input" ;;
 				term) kill -TERM "$(<"$WORK/handoff-pid")" ;;
@@ -1173,7 +1180,7 @@ for scenario in usb internal disabled storage-off non-xen dry-run unknown load-f
 	reset_fixture
 	expected_status=0
 	case $scenario in
-	usb) expected="$loaded"$'umount\nfresh Enter\nkexec -e\n' ;;
+	usb) expected="$loaded"$'umount\nkexec -e\n' ;;
 	internal|disabled|storage-off|non-xen) expected="$loaded"$'kexec -e\n' ;;
 	dry-run) expected='' ;;
 	unknown) expected=$'fatal\n'; expected_status=71 ;;
