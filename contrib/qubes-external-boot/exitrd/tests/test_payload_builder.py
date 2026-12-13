@@ -5,7 +5,6 @@ import select
 import signal
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 import stat
 import struct
@@ -727,35 +726,34 @@ class InvocationTests(unittest.TestCase):
         entries["usr/lib64/ld.so"] = regular("usr/lib64/ld.so", shared_elf())
         b.validate_payload(entries)
 
-    def check_direct_dracut_cleanup(self, cancellation):
-        # Wait for the worker independently of the short timeout under test.
+    def check_direct_dracut_cleanup(self, cancellation, *, fail_setup=False):
+        # Only the worker sends the ready byte. It holds stdout open until
+        # killed, or until teardown closes stdin after a failed assertion.
         with tempfile.TemporaryDirectory() as tmp:
-            marker = Path(tmp) / "ready"
-            worker = ("import os,sys,time; from pathlib import Path; "
-                      "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(20)")
+            worker = "import os; os.write(1, b'R'); os.read(0, 1)"
             leader = ("import subprocess,sys; "
-                      "subprocess.run([sys.executable, '-c', sys.argv[1], sys.argv[2]])")
-            argv = [sys.executable, "-c", leader, worker, str(marker)]
+                      "subprocess.run([sys.executable, '-c', sys.argv[1]])")
+            argv = [sys.executable, "-c", leader, worker]
             popen = subprocess.Popen
-            pidfd = None
+            proc = None
+            poller = select.poll()
             signal_deferred = False
             def ready_popen(*args, **kwargs):
-                nonlocal pidfd, signal_deferred
+                nonlocal proc, signal_deferred
                 self.assertTrue(kwargs.get("start_new_session"), "fixture needs a dedicated process group")
+                kwargs.update(stdin=subprocess.PIPE, stdout=subprocess.PIPE)
                 proc = popen(*args, **kwargs)
                 try:
-                    deadline = time.monotonic() + 5
-                    while not marker.exists() or not marker.read_text():
-                        if time.monotonic() >= deadline:
-                            self.fail("inert worker did not become ready")
-                        time.sleep(.005)
-                    pidfd = os.pidfd_open(int(marker.read_text()))
+                    poller.register(proc.stdout, select.POLLIN)
+                    self.assertTrue(poller.poll(5000), "inert worker did not become ready")
+                    self.assertEqual(proc.stdout.read(1), b"R", "worker exited before reporting readiness")
+                    if fail_setup:
+                        raise OSError("simulated fixture setup failure")
                     if cancellation == signal.SIGTERM:
                         os.kill(os.getpid(), cancellation)  # Before Popen returns to the builder.
                         signal_deferred = True
                 except BaseException:
-                    # The leader stays waitable until the whole fixture group
-                    # is signalled, including when pidfd_open itself fails.
+                    # Keep the leader waitable until the whole fixture group is signalled.
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
@@ -776,7 +774,10 @@ class InvocationTests(unittest.TestCase):
                 previous = signal.signal(cancellation, signal.SIG_IGN)
             try:
                 with patch.object(subprocess, "Popen", ready_popen), patch.object(os, "waitid", waiting):
-                    if cancellation:
+                    if fail_setup:
+                        with self.assertRaisesRegex(OSError, "simulated fixture setup failure"):
+                            b.run_dracut(argv, b.clean_env(tmp), timeout=.2)
+                    elif cancellation:
                         with self.assertRaisesRegex(b.BuildError, cancellation.name):
                             b.run_dracut(argv, b.clean_env(tmp), timeout=.2)
                         if cancellation == signal.SIGTERM:
@@ -785,46 +786,23 @@ class InvocationTests(unittest.TestCase):
                     else:
                         with self.assertRaises(subprocess.TimeoutExpired):
                             b.run_dracut(argv, b.clean_env(tmp), timeout=.05)
-                self.assertIsNotNone(pidfd)
-                poller = select.poll()
-                poller.register(pidfd, select.POLLIN)
-                self.assertTrue(poller.poll(1000), "worker still active after reported timeout")
+                # Neither the leader nor its worker may still hold the write end.
+                self.assertTrue(poller.poll(1000), "worker still active after cleanup")
+                self.assertEqual(proc.stdout.read(1), b"", "expected EOF after worker cleanup")
             finally:
                 if cancellation:
                     signal.signal(cancellation, previous)
-                if pidfd is not None:
-                    try:
-                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    os.close(pidfd)
+                if proc is not None:
+                    proc.stdin.close()
+                    proc.stdout.close()
 
     def test_direct_dracut_stops_nested_worker_on_timeout_or_cancellation(self):
         for cancellation in (None, signal.SIGTERM, signal.SIGINT):
             with self.subTest(cancellation=cancellation):
                 self.check_direct_dracut_cleanup(cancellation)
 
-    def test_worker_stops_when_fixture_cannot_acquire_its_pidfd(self):
-        pidfd_open = os.pidfd_open
-        observer = None
-        def fail_setup(pid):
-            nonlocal observer
-            observer = pidfd_open(pid)
-            raise OSError("simulated pidfd failure")
-        try:
-            with patch.object(os, "pidfd_open", fail_setup), self.assertRaisesRegex(OSError, "simulated pidfd"):
-                self.check_direct_dracut_cleanup(None)
-            self.assertIsNotNone(observer)
-            poller = select.poll()
-            poller.register(observer, select.POLLIN)
-            self.assertTrue(poller.poll(1000), "worker survived fixture setup failure")
-        finally:
-            if observer is not None:
-                try:
-                    signal.pidfd_send_signal(observer, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                os.close(observer)
+    def test_worker_stops_when_fixture_setup_fails(self):
+        self.check_direct_dracut_cleanup(None, fail_setup=True)
 
     def test_host_query_rejects_nonzero_exit_after_valid_output_with_sigchld_ignored(self):
         previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)

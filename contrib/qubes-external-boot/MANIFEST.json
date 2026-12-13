@@ -90,8 +90,8 @@
     },
     {
       "path": "exitrd/tests/test_payload_builder.py",
-      "bytes": 47793,
-      "sha256": "403b2b90c95ebdcf6beaa0b48fa5d5533d6fee27e8f158d7f32bc55dc0f372ec"
+      "bytes": 47074,
+      "sha256": "d7799f394353fb853b462da35078678fac185e7a2d22d85679e9f8b7583387bf"
     },
     {
       "path": "historical-r6-common.sh",
