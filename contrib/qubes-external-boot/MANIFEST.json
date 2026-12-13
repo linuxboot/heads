@@ -5,13 +5,13 @@
   "files": [
     {
       "path": "README.md",
-      "bytes": 29237,
-      "sha256": "cd6a7ab93362fd97595f2a01fe729d9b9f21e9f04a9cf2cc22518fb863d01200"
+      "bytes": 30211,
+      "sha256": "e90b565770961d97773c2336e3e7a048b34a22e731e0e2007ad6580d590e24fd"
     },
     {
       "path": "baseline-profiles.json",
-      "bytes": 2559,
-      "sha256": "4eeeb0e6a21f39d805b20bbaf9617a5dfcf4910e6e685cc4e45fcf530a09ebd7"
+      "bytes": 3073,
+      "sha256": "051dbf9c8d9fc9e99c1530b0552de3f98b1298c4cfff3690c397f758d21f3ca6"
     },
     {
       "path": "datashur/99-datashur-maint.conf",
@@ -25,18 +25,18 @@
     },
     {
       "path": "datashur/datashur-maint",
-      "bytes": 12475,
-      "sha256": "4900f72e9082079eed90ef11259c8bea328c88b718715094bd7d7bafbef66d0c"
+      "bytes": 12791,
+      "sha256": "e99468d2dd21af85c2f8abc7b968c1ade0bc17bf63e73b3bad070f95ffba4e4b"
     },
     {
       "path": "datashur/module-setup.sh",
-      "bytes": 776,
-      "sha256": "5f5bcc4d15dc66817f5b9e18aad45b42e7e4886cd0dcbfe5519a1e2519d67c65"
+      "bytes": 1388,
+      "sha256": "fd8a065f69f48ad80a2b394fd5f276554e3c2171f7040844c03b489cc22eec3f"
     },
     {
       "path": "exitrd-r6.py",
-      "bytes": 165546,
-      "sha256": "38f4b91686994ca4ca47a7ef9136491201b41c4e6e0268b3dfc37bca927c85ec"
+      "bytes": 166874,
+      "sha256": "f75bf728f9b2374300a03a910c05e71387c13514fdc81aafbe4178c030677c56"
     },
     {
       "path": "exitrd/98-v56-exitrd.conf",
@@ -60,8 +60,8 @@
     },
     {
       "path": "exitrd/payload-builder.py",
-      "bytes": 41953,
-      "sha256": "bca29ef7f3e2949d73e9860e83c4a095393bfb1f483d234602c83b5557adf0e7"
+      "bytes": 42500,
+      "sha256": "9e4774cb2ee64e81df47ae46211d69357aba47c19247e08862595d506d1d852e"
     },
     {
       "path": "exitrd/stage-exitrd.sh",
@@ -90,8 +90,8 @@
     },
     {
       "path": "exitrd/tests/test_payload_builder.py",
-      "bytes": 45773,
-      "sha256": "a529916a417d82921b575068ce4c50d335500a325a37b3defe25bf2e5e02526b"
+      "bytes": 47793,
+      "sha256": "403b2b90c95ebdcf6beaa0b48fa5d5533d6fee27e8f158d7f32bc55dc0f372ec"
     },
     {
       "path": "historical-r6-common.sh",
@@ -100,13 +100,13 @@
     },
     {
       "path": "integrate.py",
-      "bytes": 50684,
-      "sha256": "c3176266637a58ab9805de2319979ffcb9b4bf2e6f479c4056856416c6e9cd37"
+      "bytes": 50977,
+      "sha256": "1270e978948071d65737b5b244870613cf0f8bf27655e958832a7ba8cb2cf316"
     },
     {
       "path": "local-update.py",
-      "bytes": 42018,
-      "sha256": "40f4248fd0c69f6db500ed04f53b50f106fd7b007c769c10d6857dc7864f4944"
+      "bytes": 43135,
+      "sha256": "daa7334d6be2f33fe74fa8c294c5e0503f79d970117a16d357c24ba2403af366"
     },
     {
       "path": "make-delivery.py",
@@ -120,13 +120,13 @@
     },
     {
       "path": "tests/fork_fixture.py",
-      "bytes": 14144,
-      "sha256": "905a210c3e5fe409554dea8d915e764ee254b57640dfe9527a9f134b0f557795"
+      "bytes": 17412,
+      "sha256": "e04bf90b0a4a1c8a99ae411448327531dff3d649093342b6bdb8d905646a986b"
     },
     {
       "path": "tests/test_datashur_cli.py",
-      "bytes": 101431,
-      "sha256": "b1e73278875b8b9d267118d7046d481ae0d6ce7914af6ca225cc3d27d059c2c0"
+      "bytes": 107862,
+      "sha256": "550d3d5e6e05a9f22539bc62438b6e9cef9a1dd5e4350e5a47eb6156c5a5c0c8"
     },
     {
       "path": "tests/test_datashur_config.py",
@@ -145,13 +145,13 @@
     },
     {
       "path": "tests/test_integration.py",
-      "bytes": 94265,
-      "sha256": "b835eaf9d4d02f198dc7d4c9546704f6b4e8e6607ed27fa5145c013a5605507e"
+      "bytes": 95354,
+      "sha256": "f68ea231f60beae88be79ce73d8107d46ff62358b275a839d2530668de60ccb4"
     },
     {
       "path": "tests/test_local_update.py",
-      "bytes": 125391,
-      "sha256": "c4f356c5c24df087ae6e65e501d3aa33dd3b1433c1749f0eb7fe26a8a6ccff30"
+      "bytes": 130398,
+      "sha256": "3ba59a88d74382e28f5f184046f4fc3d296f05dcb314bf678b9a06cbb01099e1"
     },
     {
       "path": "tests/test_profiles.py",
@@ -160,13 +160,13 @@
     },
     {
       "path": "tests/test_publication.py",
-      "bytes": 16483,
-      "sha256": "5bc314a5de8ba6f85d8d4afd24162ee2ac199832a727b89674560d8dfe21e9f1"
+      "bytes": 16302,
+      "sha256": "ead006a8d3d430700d9c22bf55f1be579676a66119f57b93dc21b01514f68efe"
     },
     {
       "path": "tests/test_query_cleanup.py",
-      "bytes": 42704,
-      "sha256": "2c02532640427d86d60a2144e843c04fc1be6d064b5fce41cf057d3788a5e724"
+      "bytes": 42976,
+      "sha256": "6e875ef18aac85439180e70cf44f397014b080b6f1a00634123d3bd8119b4dbf"
     },
     {
       "path": "tests/test_sigchld.py",
@@ -175,8 +175,8 @@
     },
     {
       "path": "v56-maint-r6.py",
-      "bytes": 255353,
-      "sha256": "be2f0220a0b4d4489a66bda8d90c1d7a7fe3a95c7dd6534c30b79b19428fdb77"
+      "bytes": 258789,
+      "sha256": "1b06bcf912c67154acf49d4842d7d72675826f0c77ecd5f4f63561984bf51bc0"
     }
   ]
 }

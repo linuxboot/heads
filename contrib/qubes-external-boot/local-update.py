@@ -32,6 +32,9 @@ R36_EXITRD_HASHES = {
     'stage-exitrd.sh': '6adce276d7bcc1cc13946196a5b17f349abee1ae7447e604f900cfcf6fda87d6',
     'module-setup.sh': '35dfcc37622b185d308e5d1f4a6cb5cb6b5b11095daa9a8df18cb3d80ff06c25',
 }
+# The two published updaters at 02238d8 and f8f745e installed identical components.
+F8_EXITRD_HASHES = {**R36_EXITRD_HASHES,
+                    'candidate-verify.py': '8cff99c547c6151c52d42a0e40eb455386d45824d28d9e7ca90e386504449b59'}
 # Exact installed R6 inventory from commit 93b1228e1a1ea15dacc95c6b5148e45110fe71d0.
 PREVIOUS_EXITRD_HASHES = {
     'payload-builder.py': 'e7bd294f143f3b65123ccd77929cd71dafe27d2c02ac5442be966e189e10a137',
@@ -67,8 +70,12 @@ PREVIOUS_PROFILE_PAIRS = {('original-v56', 'original-r4'), ('reviewed-public', '
 # Each trial installer can add its exitrd to any supported maintenance profile.
 R36_TRIAL_PROFILES = ('original-v56', 'reviewed-public', 'reviewed-r6', 'published-r36')
 R36_PROFILE_PAIRS = PREVIOUS_PROFILE_PAIRS | {(name, 'published-r36') for name in R36_TRIAL_PROFILES}
-TRIAL_PROFILES = (*R36_TRIAL_PROFILES, 'reviewed-r6-hardened')
-PROFILE_PAIRS = R36_PROFILE_PAIRS | {(name, 'fixed') for name in TRIAL_PROFILES}
+F8_TRIAL_PROFILES = (*R36_TRIAL_PROFILES, 'published-f8f745e')
+F8_PROFILE_PAIRS = R36_PROFILE_PAIRS | {(name, 'published-f8f745e') for name in F8_TRIAL_PROFILES}
+TRIAL_PROFILES = (*F8_TRIAL_PROFILES, 'reviewed-r6-hardened')
+# Earlier hardened maintenance tools shipped with the complete F8 exitrd.
+PRIOR_HARDENED_PAIRS = F8_PROFILE_PAIRS | {('reviewed-r6-hardened', 'published-f8f745e')}
+PROFILE_PAIRS = PRIOR_HARDENED_PAIRS | {(name, 'fixed') for name in TRIAL_PROFILES}
 
 
 def need(condition, message):
@@ -118,6 +125,8 @@ def identify_exitrd(data):
     if all(data[p] == b for p, b in targets.items()):
         return 'fixed'
     hashes = {p.name: core.sha(data[p]) for p in targets}
+    if hashes == F8_EXITRD_HASHES:
+        return 'published-f8f745e'
     if hashes == R36_EXITRD_HASHES:
         return 'published-r36'
     if hashes == PREVIOUS_EXITRD_HASHES:
@@ -151,14 +160,17 @@ def backup_delivery(record, identifiers=None):
     current = {p: core.sha(data) for p, data in desired(identifiers).items()}
     if hashes == current:
         return 'current'
+    published_exitrd = {'published-r36': R36_EXITRD_HASHES, 'published-f8f745e': F8_EXITRD_HASHES,
+                        'reviewed-r6-hardened': F8_EXITRD_HASHES}
     for profile in core.BASELINE_PROFILES:
-        if profile['name'] == 'published-r36':
-            # R36 and this delivery instantiate the same installation-specific common.sh.
+        name = profile['name']
+        if name in published_exitrd:
+            # These deliveries instantiate the same installation-specific common.sh.
             published = {Path(p): value for p, value in profile['files'].items()}
             published[core.COMMON] = current[core.COMMON]
-            published.update({p: R36_EXITRD_HASHES[p.name] for p in core.targets()})
+            published.update({p: published_exitrd[name][p.name] for p in core.targets()})
             if hashes == published:
-                return 'published-r36'
+                return name
     need(hashes == previous_target_hashes(identifiers),
          'Backup targets do not match one complete current or historical R6 delivery.')
     return 'previous-r6'
@@ -575,6 +587,10 @@ def load_backup(path, *, archived=False, retained=False):
     need(pair in PROFILE_PAIRS, 'The backup mixes different reviewed versions.')
     need(record['root_uuid'] == identifiers['DS_ROOT_UUID'], 'Backup root identity differs.')
     delivery = backup_delivery(record, identifiers)
+    need(delivery != 'reviewed-r6-hardened' or pair in PRIOR_HARDENED_PAIRS,
+         'Earlier hardened backup contains an unsupported original inventory.')
+    need(delivery != 'published-f8f745e' or pair in F8_PROFILE_PAIRS,
+         'Published f8f745e backup contains an unsupported original inventory.')
     need(delivery != 'published-r36' or pair in R36_PROFILE_PAIRS,
          'Published R36 backup contains an unsupported original inventory.')
     need(delivery != 'previous-r6' or pair in PREVIOUS_PROFILE_PAIRS,

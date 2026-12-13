@@ -119,6 +119,17 @@ layouts that require its original staging behavior, described below.
 The updater recognizes the complete published R6 inventory separately from the
 `reviewed-r6-hardened` profile. For an installation from commit `8fffd249`,
 `check` reports `published-r36` for the installed R36 maintenance tools and exitrd when both match.
+For commits `02238d8` and `f8f745e`, it reports `published-f8f745e` for both
+the maintenance tools and the exitrd. Both commits installed the same nine
+files. Updating from either changes the maintenance CLI, its dracut module
+and the exitrd payload builder.
+
+If `check` reports `reviewed-r6-hardened` for the maintenance tools and
+`published-f8f745e` for the exitrd, only the payload builder differs.
+To replace it, `/usr/local/lib/v56-exitrd` and `/usr/local/lib` must share a
+writable mount. After the update, `check` reports `fixed` for the exitrd and
+`current` for the installation. The existing boot images stay unchanged.
+
 Keep the existing backups during the upgrade. Use the newest updater to roll
 back the migrations in reverse order. Pending migrations must be recovered
 first. A record still in `prepared`
@@ -201,8 +212,9 @@ physical boot/shutdown test are subsequent steps.
 ## Exitrd trial installer compatibility
 
 The separate `exitrd-r6.py` retains the R5 trial interface. It recognizes complete
-`original-v56`, `reviewed-public`, `reviewed-r6` and `reviewed-r6-hardened`
-maintenance profiles and rejects mixed versions. UUID assignments are parsed as literal values, never
+`original-v56`, `reviewed-public`, `reviewed-r6`, `published-r36`,
+`published-f8f745e` and `reviewed-r6-hardened` maintenance profiles and rejects
+mixed versions. UUID assignments are parsed as literal values, never
 executed, and the root UUID must match the running system.
 
 The trial installer adds or verifies the five exitrd components. It does not
@@ -304,6 +316,11 @@ without a value. Even an unquoted `rd.shell=0` in the boot entry triggers
 this check. Static image verification can still pass. After a physical boot,
 check the exitrd `READY` marker and test shutdown separately.
 
+`READY` records successful preparation at boot, but a remount with `noexec`
+can leave it visible while preventing execution of `/run/initramfs/shutdown`.
+Keep the mount flags and topology of `/run/initramfs` and its submounts
+unchanged from the readiness check through execution of the shutdown script.
+
 The boot hook prepares the shutdown files on a writable RAM mount that does
 not propagate mounts to peers. It tries `/run`, the initramfs payload directory,
 then `/dev`. When the only writable candidates are shared `/run` and
@@ -334,7 +351,7 @@ version of the boot entry you are updating.
 
 ```sh
 datashur-maint candidate KERNEL &&
-    python3 -I exitrd-r6.py verify KERNEL &&
+    python3 -I ./exitrd-r6.py verify KERNEL &&
     datashur-maint activate KERNEL
 ```
 

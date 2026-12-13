@@ -1,11 +1,13 @@
 """Linux test fixtures for inode attributes and isolated child processes."""
 from contextlib import contextmanager
 import ctypes
+import errno
 import fcntl
 import importlib
 from pathlib import Path
 import os
 import select
+import selectors
 import signal
 import struct
 import subprocess
@@ -14,6 +16,98 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+
+
+_PIDFD_UNAVAILABLE = (errno.ENOSYS, errno.EPERM, errno.EACCES)
+
+
+@contextmanager
+def optional_pidfd(pid):
+    fd = None
+    opener = getattr(os, 'pidfd_open', None)
+    if opener is not None:
+        try:
+            fd = opener(pid)
+        except OSError as error:
+            if error.errno not in _PIDFD_UNAVAILABLE:
+                raise
+    try:
+        yield fd
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def child_exited(pid):
+    """Leave the single-threaded caller's child waitable and its PID reserved."""
+    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def wait_for_worker(pid, cancel_fd, timeout):
+    with optional_pidfd(pid) as fd:
+        if fd is not None:
+            ready, _, _ = select.select([fd, cancel_fd], [], [], timeout)
+            if fd in ready:
+                return 'exit'
+            return 'cancel' if ready else 'timeout'
+
+        deadline = time.monotonic() + timeout
+        while not child_exited(pid):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 'timeout'
+            if select.select([cancel_fd], [], [], min(.025, remaining))[0]:
+                return 'exit' if child_exited(pid) else 'cancel'
+        return 'exit'
+
+
+def _wait_until(observed, timeout):
+    deadline = time.monotonic() + timeout
+    while not observed():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(.01, remaining))
+    return True
+
+
+@contextmanager
+def watch_process(pid, *, reaped=False):
+    """Open while the fixture holds its target alive. Never reopen a numeric PID."""
+    with optional_pidfd(pid) as fd:
+        if fd is not None:
+            if not reaped:
+                with selectors.PollSelector() as poll:
+                    poll.register(fd, selectors.EVENT_READ)
+                    yield lambda timeout=0: bool(poll.select(timeout))
+                return
+            send = getattr(signal, 'pidfd_send_signal', None)
+            if send is not None:
+                def collected():
+                    try:
+                        send(fd, 0)  # Signal 0 still finds a zombie.
+                    except ProcessLookupError:
+                        return True
+                    return False
+                try:
+                    collected()  # Check that this operation is permitted while the target is held.
+                except OSError as error:
+                    if error.errno not in _PIDFD_UNAVAILABLE:
+                        raise
+                else:
+                    yield lambda timeout=0: _wait_until(collected, timeout)
+                    return
+
+        with open(f'/proc/{pid}/stat', 'rb', buffering=0) as stat_file:
+            def observed():
+                try:
+                    stat = os.pread(stat_file.fileno(), 8192, 0)
+                except ProcessLookupError:
+                    return True  # The original task was reaped, even if the PID has been reused.
+                # The command in parentheses can itself contain spaces and closing parentheses.
+                state = stat.rsplit(b') ', 1)[1].split(None, 1)[0]
+                return not reaped and state in (b'Z', b'X')
+            yield lambda timeout=0: _wait_until(observed, timeout)
 
 
 @contextmanager
@@ -319,10 +413,9 @@ def _guard_case(command, timeout=45):
     try:
         # The worker inherits the runner's original mask.
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGUSR1})
-        with os.fdopen(os.pidfd_open(worker.pid), 'rb', buffering=0) as leader:
-            ready, _, _ = select.select([leader, sys.stdin], [], [], timeout)
-            if leader in ready:
-                return worker.wait(timeout=5)
+        event = wait_for_worker(worker.pid, sys.stdin, timeout)
+        if event == 'exit':
+            return worker.wait(timeout=5)
         # SIGALRM raises an ordinary timeout inside unittest so its cleanups
         # can run. A stopped or unresponsive worker gets a bounded grace period.
         worker.send_signal(signal.SIGALRM)
@@ -330,7 +423,7 @@ def _guard_case(command, timeout=45):
             worker.wait(timeout=2)
         except subprocess.TimeoutExpired:
             pass
-        if ready:
+        if event == 'cancel':
             raise TimeoutError('subreaper case cancelled by its caller')
         raise TimeoutError('subreaper case exceeded its deadline')
     finally:

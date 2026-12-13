@@ -30,6 +30,15 @@
     "name": "reviewed-r6-hardened",
     "common_sha256": "7a475afb02b3ed0917810386639147cf2f0e4e69a1d1b5b082ccb040601b4450",
     "files": {
+      "/usr/local/sbin/datashur-maint": "e99468d2dd21af85c2f8abc7b968c1ade0bc17bf63e73b3bad070f95ffba4e4b",
+      "/usr/lib/dracut/modules.d/99datashur-maint/module-setup.sh": "fd8a065f69f48ad80a2b394fd5f276554e3c2171f7040844c03b489cc22eec3f",
+      "/etc/dracut.conf.d/99-datashur-maint.conf": "3fec67911998f8fc193304c90abe79f83a96c556776e15fc043c52db27c7e11c"
+    }
+  },
+  {
+    "name": "published-f8f745e",
+    "common_sha256": "7a475afb02b3ed0917810386639147cf2f0e4e69a1d1b5b082ccb040601b4450",
+    "files": {
       "/usr/local/sbin/datashur-maint": "4900f72e9082079eed90ef11259c8bea328c88b718715094bd7d7bafbef66d0c",
       "/usr/lib/dracut/modules.d/99datashur-maint/module-setup.sh": "5f5bcc4d15dc66817f5b9e18aad45b42e7e4886cd0dcbfe5519a1e2519d67c65",
       "/etc/dracut.conf.d/99-datashur-maint.conf": "3fec67911998f8fc193304c90abe79f83a96c556776e15fc043c52db27c7e11c"

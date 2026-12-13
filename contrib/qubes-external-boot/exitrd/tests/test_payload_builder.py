@@ -173,6 +173,38 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(b.BuildError):
             b.validate_payload(entries)
 
+    def test_deep_implicit_parents_shared_by_siblings(self):
+        class CountedEntries(dict):
+            lookups = 0
+
+            def __getitem__(self, name):
+                self.lookups += 1
+                return super().__getitem__(name)
+
+            def get(self, *args):
+                self.lookups += 1
+                return super().get(*args)
+
+        parent = "usr/" + "d/" * 64
+        names = [parent + str(i) for i in range(32)]
+        entries = CountedEntries((name, regular(name)) for name in names)
+        b.validate_paths(entries)
+        # Bound dictionary probes rather than measuring platform-specific timings.
+        self.assertLess(entries.lookups, 64 + 4 * len(names))
+        entries["usr/d"] = regular("usr/d")
+        with self.assertRaisesRegex(b.BuildError, "non-directory ancestor"):
+            b.validate_paths(entries)
+
+    def test_non_directory_ancestor_reports_child_in_archive_order(self):
+        # '-' sorts before '/', separating a parent and its descendants.
+        files = {"usr/tool": regular("usr/tool"), "usr/tool-alt": regular("usr/tool-alt")}
+        b.validate_paths(files)
+        child = "usr/tool/z"
+        link = b.Entry(child, stat.S_IFLNK | 0o777, b"../tool-alt")
+        entries = {child: link, "usr/tool/a": regular("usr/tool/a"), **files}
+        with self.assertRaisesRegex(b.BuildError, "non-directory ancestor: " + child):
+            b.validate_paths(entries)
+
     def test_required_log_directory_cannot_be_omitted(self):
         entries = minimal()
         del entries["log"]
@@ -273,6 +305,17 @@ class ArchiveTests(unittest.TestCase):
         entries["bin/sh"] = b.Entry("bin/sh", stat.S_IFLNK | 0o777, b"../usr/bin/bash")
         self.assertEqual(b.resolve_entry(entries, "bin/sh"), "usr/bin/bash")
         b.validate_payload(entries)
+
+    def test_link_expansion_preserves_the_suffix_at_the_visit_limit(self):
+        target = "usr/lib/tools/bin/sh"
+        entries = {target: regular(target)}
+        for i in range(41):
+            name = f"usr/link{i}"
+            destination = f"link{i + 1}/." if i < 40 else "lib/tools"
+            entries[name] = b.Entry(name, stat.S_IFLNK | 0o777, destination.encode("ascii"))
+        self.assertEqual(b.resolve_entry(entries, "usr/link1/bin/sh"), target)
+        with self.assertRaisesRegex(b.BuildError, "symlink cycle"):
+            b.resolve_entry(entries, "usr/link0/bin/sh")
 
     def test_stored_symlink_target_must_fit_tmpfs_before_resolution(self):
         entries = minimal()

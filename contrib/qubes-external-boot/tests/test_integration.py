@@ -6,7 +6,6 @@ import importlib.util
 import io
 import json
 import os
-import select
 import signal
 import shlex
 import shutil
@@ -20,9 +19,9 @@ import unittest
 from unittest import mock
 
 if __package__:
-    from .fork_fixture import SubreaperTestCase, fixture_inode_flags
+    from .fork_fixture import SubreaperTestCase, fixture_inode_flags, watch_process
 else:
-    from fork_fixture import SubreaperTestCase, fixture_inode_flags
+    from fork_fixture import SubreaperTestCase, fixture_inode_flags, watch_process
 
 BASE = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('integration_under_test', BASE / 'integrate.py')
@@ -317,8 +316,9 @@ class IntegrationTests(IntegrationFixture):
                          'print(json.dumps(result))\n')
         probe_argv = [sys.executable, str(probe), *(str(path) for path in locks)]
         build = ('set -euo pipefail\ninitdir=' + shlex.quote(str(self.ram / 'module-build')) + '\n'
+                 'DRACUT_TMPDIR="$2"\noutfile="$2/prova-$1.img"\n'
                  'inst_dir() { mkdir -p "$initdir$1"; }\n'
-                 '. ' + shlex.quote(str(module)) + '\ninstall\nprintf candidate > "$2/prova-$1.img"\n' + shlex.join(probe_argv))
+                 '. ' + shlex.quote(str(module)) + '\ninstall\nprintf candidate > "$outfile"\n' + shlex.join(probe_argv))
         query_reports = []
         def host_check(**kwargs):
             self.assertEqual(stat.S_IMODE(locks[0].stat().st_mode), 0o600)
@@ -1099,6 +1099,54 @@ class IntegrationTests(IntegrationFixture):
                 self.assertEqual(reason in str(caught.exception), accepted)
                 self.assertNotIn('PRIVATE_TEST_BYTES', str(caught.exception))
 
+    def test_second_interrupt_before_owned_image_cleanup_keeps_first_cancellation(self):
+        image, receipt = M.kernel_paths('test')
+        self.setup_verification()
+        first = KeyboardInterrupt('verification interrupted')
+        delivered = []
+
+        def interrupt(signum, frame):
+            delivered.append((signum, image.exists()))
+            if signum == signal.SIGINT:
+                raise first
+            raise KeyboardInterrupt('second interrupt')
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, sig, signal.signal(sig, interrupt))
+
+        capture = M.query_output
+
+        def cancel_capture(*args, **kwargs):
+            if not kwargs.get('stop_at_exit'):
+                signal.raise_signal(signal.SIGINT)
+            return capture(*args, **kwargs)
+
+        # Interrupt the first handler line, before cleanup can mask signals.
+        sent = []
+
+        def interrupt_handoff(frame, event, arg):
+            if (frame.f_code is M.verify.__code__ and event == 'line' and not sent
+                    and sys.exc_info()[1] is first):
+                sent.append(True)
+                signal.raise_signal(signal.SIGTERM)
+            return interrupt_handoff
+
+        with image.open('xb') as built, fixture_image_hash(), \
+                mock.patch.object(M, 'HEADER_VERIFY', 'exit 1'), \
+                mock.patch.object(M, 'query_output', side_effect=cancel_capture):
+            previous_trace = sys.gettrace()
+            try:
+                sys.settrace(interrupt_handoff)
+                with self.assertRaises(KeyboardInterrupt) as error:
+                    M.verify('test', built_image_fd=built.fileno())
+            finally:
+                sys.settrace(previous_trace)
+        self.assertTrue(sent)
+        self.assertFalse(image.exists(), 'failed candidate survived the second interrupt')
+        self.assertFalse(receipt.exists())
+        self.assertIs(error.exception, first)
+        self.assertEqual(delivered, [(signal.SIGINT, True), (signal.SIGTERM, False)])
+
     def test_second_interrupt_during_owned_image_cleanup_preserves_verification_error(self):
         image, receipt = M.kernel_paths('test')
         first = KeyboardInterrupt('verification interrupted')
@@ -1599,39 +1647,26 @@ class ProcessCancellationTests(SubreaperTestCase, IntegrationFixture):
             self.run_interrupted_verifier(KeyboardInterrupt, fd)
 
     def test_fixture_releases_unannounced_reader_after_verifier_is_killed(self):
-        reader = None
+        reader_pid = reader_exited = None
         wait_for_marker = self.wait_for_child_ready
         def stop_verifier(process, marker):
-            nonlocal reader
-            pid = wait_for_marker(process, marker.with_suffix('.waiting'))
-            reader = os.pidfd_open(pid)
-            self.assertEqual(os.getsid(pid), pid)
+            nonlocal reader_pid, reader_exited
+            reader_pid = wait_for_marker(process, marker.with_suffix('.waiting'))
+            reader_exited = self.stack.enter_context(watch_process(reader_pid))
+            self.assertEqual(os.getsid(reader_pid), reader_pid)
             self.assertFalse(marker.exists(), 'reader announced readiness before release')
             os.kill(process.pid, signal.SIGKILL)
             raise RuntimeError('verifier stopped before readiness')
-        try:
-            with self.reader_release_pipe() as fd:
-                with mock.patch.object(self, 'wait_for_child_ready', side_effect=stop_verifier), \
-                        self.assertRaisesRegex(RuntimeError, 'verifier stopped before readiness'):
-                    self.run_interrupted_verifier(KeyboardInterrupt, fd, wait_for_eof=True)
-                events = select.poll()
-                events.register(reader, select.POLLIN)
-                self.assertFalse(events.poll(0), 'reader exited while the release writer was still open')
-            # Only the fallback is being tested here: a killed verifier cannot
-            # reap its child. The regular cancellation tests check reap with
-            # this pipe still open.
-            self.assertTrue(events.poll(2000), 'fixture EOF left the reader running')
-            exited = os.waitid(os.P_PIDFD, reader, os.WEXITED | os.WNOHANG)
-            self.assertIsNotNone(exited, 'subreaper did not collect the adopted reader')
-            self.assertEqual((exited.si_code, exited.si_status), (os.CLD_EXITED, 0))
-        finally:
-            if reader is not None:
-                try:
-                    signal.pidfd_send_signal(reader, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                finally:
-                    os.close(reader)
+        with self.reader_release_pipe() as fd:
+            with mock.patch.object(self, 'wait_for_child_ready', side_effect=stop_verifier), \
+                    self.assertRaisesRegex(RuntimeError, 'verifier stopped before readiness'):
+                self.run_interrupted_verifier(KeyboardInterrupt, fd, wait_for_eof=True)
+            self.assertFalse(reader_exited(), 'reader exited while the release writer was still open')
+        # This worker is the subreaper. The adopted reader retains its PID until this wait.
+        self.assertTrue(reader_exited(2), 'fixture EOF left the reader running')
+        exited = os.waitid(os.P_PID, reader_pid, os.WEXITED | os.WNOHANG)
+        self.assertIsNotNone(exited, 'subreaper did not collect the adopted reader')
+        self.assertEqual((exited.si_pid, exited.si_code, exited.si_status), (reader_pid, os.CLD_EXITED, 0))
 
     def run_interrupted_verifier(self, exception, reader_fd, *, wait_for_eof=False):
         marker = self.root / 'child.pid'
@@ -1671,43 +1706,25 @@ select.select([fd], [], [], 20)
             'sys.exit(v.main(["--image","inert","--kernel","inert"]))\n')
         real_output = M.query_output
         def read_output(process, timeout, **kwargs):
-            nonlocal child_handle
+            nonlocal reader_reaped
             if not kwargs.get('stop_at_exit'):
                 # Test cancellation of a ready reader, independently of startup.
                 # query already owns the process handle if readiness fails.
                 child_pid = self.wait_for_child_ready(process, marker)
-                child_handle = os.pidfd_open(child_pid)
+                reader_reaped = self.stack.enter_context(watch_process(child_pid, reaped=True))
                 if exception is KeyboardInterrupt:
                     raise KeyboardInterrupt
             return real_output(process, timeout, **kwargs)
-        child_handle = None
+        reader_reaped = None
         # The reader inherits only the read end at spawn. EOF releases it even
         # if the verifier dies before the fixture can learn its PID.
-        try:
-            with mock.patch.object(M, 'query_output', side_effect=read_output), self.assertRaises(exception):
-                M.query([sys.executable, str(verifier), str(reader_fd)], timeout=.6,
-                        maintenance_lock_fd=reader_fd)
-            self.assertIsNotNone(child_handle, 'cancellation must follow child readiness')
-            self.assertTrue(waited.exists(), 'verifier did not collect the reader exit status')
-            self.assertEqual(waited.read_text(), f'{marker.read_text()} {-signal.SIGKILL}')
-            # Signal 0 still sees a zombie. The pidfd cannot refer to a reused PID.
-            deadline = time.monotonic() + 1
-            while True:
-                try:
-                    signal.pidfd_send_signal(child_handle, 0)
-                except ProcessLookupError:
-                    break
-                if time.monotonic() >= deadline:
-                    self.fail('verifier child was not reaped after cancellation')
-                time.sleep(.01)
-        finally:
-            if child_handle is not None:
-                try:
-                    signal.pidfd_send_signal(child_handle, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                finally:
-                    os.close(child_handle)
+        with mock.patch.object(M, 'query_output', side_effect=read_output), self.assertRaises(exception):
+            M.query([sys.executable, str(verifier), str(reader_fd)], timeout=.6,
+                    maintenance_lock_fd=reader_fd)
+        self.assertIsNotNone(reader_reaped, 'cancellation must follow child readiness')
+        self.assertTrue(waited.exists(), 'verifier did not collect the reader exit status')
+        self.assertEqual(waited.read_text(), f'{marker.read_text()} {-signal.SIGKILL}')
+        self.assertTrue(reader_reaped(1), 'verifier child was not reaped after cancellation')
 
 
 if __name__ == '__main__':

@@ -6,7 +6,7 @@ the CLI fixture. Real flock, SHA-256, cat, cmp and rename operate inside a
 TemporaryDirectory. Mount tests use tmpfs only inside an isolated user/mount
 namespace. No host mount, block device, dracut or updater is used.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import errno
 import fcntl
@@ -14,7 +14,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import select
 import selectors
 import shlex
 import shutil
@@ -28,9 +27,9 @@ import unittest
 from unittest import mock
 
 if __package__:
-    from .fork_fixture import SubreaperTestCase, owned_session
+    from .fork_fixture import SubreaperTestCase, child_exited, optional_pidfd, owned_session, wait_for_worker, watch_process
 else:
-    from fork_fixture import SubreaperTestCase, owned_session
+    from fork_fixture import SubreaperTestCase, child_exited, optional_pidfd, owned_session, wait_for_worker, watch_process
 
 BASE = Path(__file__).resolve().parents[1]
 CLI_SOURCE = (BASE / 'datashur/datashur-maint').read_text()
@@ -77,17 +76,21 @@ def finish_fixture(proc, *, timeout):
     try:
         # Wait for both EOFs and leader exit without reaping the leader.
         # communicate() can reap it while handling a KeyboardInterrupt.
-        with os.fdopen(os.pidfd_open(proc.pid), 'rb', buffering=0) as leader, \
-                selectors.PollSelector() as poll:
-            for stream in (*buffers, leader):
+        with optional_pidfd(proc.pid) as leader, selectors.PollSelector() as poll:
+            for stream in buffers:
                 poll.register(stream, selectors.EVENT_READ)
-            while poll.get_map():
+            if leader is not None:
+                poll.register(leader, selectors.EVENT_READ)
+            while poll.get_map() or (leader is None and not child_exited(proc.pid)):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(proc.args, timeout)
+                # After both EOFs, a host without pidfds can only poll waitid.
+                if not poll.get_map():
+                    remaining = min(.025, remaining)
                 for key, _ in poll.select(remaining):
                     stream = key.fileobj
-                    if stream is not leader:
+                    if stream in buffers:
                         chunk = os.read(key.fd, 65536)
                         if chunk:
                             buffers[stream].extend(chunk)
@@ -419,14 +422,12 @@ umount() {
         self.script.write_text('sleep 30 &\nprintf "%s" "$!" > "$TEST_ROOT/pid.tmp"\n'
                                'mv "$TEST_ROOT/pid.tmp" "$TEST_ROOT/sleeper"\n')
         with fixture_process(['bash', str(self.script)], env=self.env) as proc:
-            child = None
-            try:
-                deadline = time.monotonic() + 5
-                while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-                    if time.monotonic() >= deadline:
-                        self.fail('shell did not exit before cancellation')
-                    time.sleep(.01)
-                child = os.pidfd_open(int(marker.read_text()))
+            deadline = time.monotonic() + 5
+            while not child_exited(proc.pid):
+                if time.monotonic() >= deadline:
+                    self.fail('shell did not exit before cancellation')
+                time.sleep(.01)
+            with watch_process(int(marker.read_text())) as holder_exited:
                 if interrupt:
                     # The actual SIGINT arrives during pipe capture, with the
                     # leader already waitable and the child holding both pipes.
@@ -437,17 +438,7 @@ umount() {
                 else:
                     with self.assertRaises(subprocess.TimeoutExpired):
                         finish_fixture(proc, timeout=.05)
-                events = select.poll()
-                events.register(child, select.POLLIN)
-                self.assertTrue(events.poll(1000), 'cancellation left the pipe holder running')
-            finally:
-                if child is not None:
-                    try:
-                        signal.pidfd_send_signal(child, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    finally:
-                        os.close(child)
+                self.assertTrue(holder_exited(1), 'cancellation left the pipe holder running')
 
     def start_paused(self, *args, mode):
         return self.start_paused_command(['bash', str(self.script), *args], mode)
@@ -628,7 +619,8 @@ umount() {
             rebuilt = self.run_cli('candidate', 'test', mode='overwrite_candidate')
             self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
             self.assertNotEqual(json.loads(first)['image_sha256'], digest(self.image.read_bytes()))
-            self.assertIn('exitrd-r6.py verify test', self.assert_exitrd_activation_refused())
+            self.assertIn('from the delivery directory: python3 -I ./exitrd-r6.py verify test',
+                          self.assert_exitrd_activation_refused())
             self.assertEqual(report.read_bytes(), first)
             trial.publish_report(report, self.report_fields())
         active = self.run_cli('activate', 'test')
@@ -637,7 +629,8 @@ umount() {
 
     def test_module_requires_matching_report_before_publication(self):
         self.report.unlink()
-        self.assertIn('exitrd-r6.py verify test', self.assert_exitrd_activation_refused())
+        self.assertIn('from the delivery directory: python3 -I ./exitrd-r6.py verify test',
+                      self.assert_exitrd_activation_refused())
 
     def test_missing_module_stops_activation_even_with_matching_receipts(self):
         self.env['TEST_EXITRD_MODULE'] = 'no'
@@ -658,7 +651,9 @@ umount() {
                                                          sort_keys=True) + '\n')
                     else:
                         self.report.unlink(missing_ok=True)
-                    self.assertIn('missing the v56-exitrd module', self.assert_exitrd_activation_refused())
+                    reason = self.assert_exitrd_activation_refused()
+                    self.assertIn('missing the v56-exitrd module', reason)
+                    self.assertIn('from the delivery directory: python3 -I ./exitrd-r6.py verify test', reason)
         # The optional diagnostic scanner for candidates must not run here.
         calls = self.root / 'unexpected-check'
         verifier.write_text(f'from pathlib import Path\nPath({str(calls)!r}).touch()\n')
@@ -1367,7 +1362,7 @@ dracut() {
         candidate = self.run_cli('candidate', 'test')
         self.assertEqual(candidate.returncode, 0, candidate.stderr)
         self.assertIn(b'v56-exitrd', self.image.read_bytes().splitlines())
-        self.assertIn('exitrd-r6.py verify test', self.assert_exitrd_activation_refused())
+        self.assertIn('python3 -I ./exitrd-r6.py verify test', self.assert_exitrd_activation_refused())
         self.report.write_text(json.dumps(self.report_fields(), indent=2, sort_keys=True) + '\n')
         self.report.chmod(0o600)
         active = self.run_cli('activate', 'test')
@@ -1632,18 +1627,21 @@ stat() {
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('private root-owned file with a single link', result.stderr)
 
-    def test_new_direct_image_cannot_inherit_readable_default_acl(self):
+    def set_readable_default_acl(self, *directories):
         if not shutil.which('setfacl'):
             self.skipTest('setfacl unavailable for the ACL fixture')
-        self.active.unlink()
-        work = self.ram / 'tmp/dracut.fixture'
-        work.mkdir()
-        for directory in (work, self.boot):
-            acl = subprocess.run(['setfacl', '-d', '-m', 'u::rwx,g::r-x,o::r-x', directory],
+        for directory in directories:
+            acl = subprocess.run(['setfacl', '-d', '-m', 'u::rwx,g::r-x,o::---', directory],
                                  text=True, capture_output=True, timeout=5)
             if acl.returncode and 'Operation not supported' in acl.stderr:
                 self.skipTest('POSIX default ACLs unavailable on fixture filesystem')
             self.assertEqual(acl.returncode, 0, acl.stderr)
+
+    def test_new_direct_image_cannot_inherit_readable_default_acl(self):
+        self.active.unlink()
+        work = self.ram / 'tmp/dracut.fixture'
+        work.mkdir()
+        self.set_readable_default_acl(work, self.boot)
         self.runner.write_text(self.runner.read_text().replace(
             'outfile="$TEST_ROOT/ram/prova-test.img"', 'outfile="$TEST_ROOT/boot/initramfs-test.img"') +
             'umask 077\nprintf "NEW IMAGE" > "$DRACUT_TMPDIR/initramfs.img"\n'
@@ -1657,6 +1655,60 @@ stat() {
         subprocess.run(['bash', '-p', str(self.runner)], env=self.env, check=True, timeout=5)
         self.assertEqual(self.active.read_bytes(), b'NEW IMAGE')
         self.assertEqual(self.active.stat().st_mode & 0o777, 0o600)
+
+    def test_candidate_with_inherited_acl_cannot_publish_a_receipt(self):
+        self.image.unlink()
+        work = self.ram / 'tmp/dracut.fixture'
+        work.mkdir()
+        self.set_readable_default_acl(work, self.ram)
+        with self.runner.open('a') as script:
+            script.write('umask 077\nprintf "NEW IMAGE" > "$DRACUT_TMPDIR/initramfs.img"\n'
+                         'cp --reflink=auto "$DRACUT_TMPDIR/initramfs.img" "$outfile"\n')
+        result = self.run_cli('candidate', 'test', mode='module_build')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('default ACL', result.stderr)
+        self.assertFalse(self.image.exists())
+        self.assertFalse(self.record.exists())
+        # A forced copy into an existing private inode preserves its mode.
+        self.image.touch(mode=0o600)
+        result = self.run_cli('candidate', 'test', mode='module_build')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.image.read_bytes(), b'NEW IMAGE')
+        self.assertEqual(stat.S_IMODE(self.image.stat().st_mode), 0o600)
+        self.assertTrue(self.record.exists())
+        # A default ACL on just the output directory need not prevent creation.
+        self.image.unlink()
+        (work / 'initramfs.img').unlink()
+        subprocess.run(['setfacl', '-k', work], check=True, timeout=5)
+        result = self.run_cli('candidate', 'test', mode='module_build')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(stat.S_IMODE(self.image.stat().st_mode), 0o600)
+
+    def test_candidate_refuses_a_nonprivate_dracut_output_before_recording_success(self):
+        with self.runner.open('a') as script:
+            script.write('chmod 0640 "$outfile"\n')
+        result = self.run_cli('candidate', 'test', mode='module_build')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('private root-owned file', result.stderr)
+        self.assertFalse(self.record.exists())
+
+    def test_new_trial_image_checks_inherited_acl_before_dracut_copies(self):
+        stage = self.ram / 'tmp/exitrd-scratch-acl'
+        stage.mkdir(mode=0o700)
+        work = stage / 'dracut.fixture'
+        work.mkdir()
+        self.set_readable_default_acl(work, stage)
+        self.env['V56_EXITRD_SCRATCH'] = str(stage)
+        runner = self.runner.read_text().replace('$TEST_ROOT/ram/tmp/dracut.fixture', str(work))
+        self.runner.write_text(runner.replace('$TEST_ROOT/ram/prova-test.img', str(stage / 'prova-test.img')))
+        self.run_mount_namespace(r'''
+if bash -p "$TEST_ROOT/run-module" 2>"$TEST_ROOT/trial-error"; then exit 1; fi
+grep -Fq 'default ACL' "$TEST_ROOT/trial-error"
+[[ ! -e "$V56_EXITRD_SCRATCH/prova-test.img" ]]
+setfacl -k "$V56_EXITRD_SCRATCH/dracut.fixture"
+bash -p "$TEST_ROOT/run-module"
+printf 'ISOLATED_BOOT_MOUNT_OK\n'
+''')
 
     def test_direct_crypttab_directory_overlay_is_rejected(self):
         self.image.unlink()
@@ -1864,7 +1916,7 @@ fi
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('checksum', result.stderr)
         self.assertIn('datashur-maint candidate test', result.stderr)
-        self.assertIn('exitrd-r6.py verify test', result.stderr)
+        self.assertIn('from the delivery directory: python3 -I ./exitrd-r6.py verify test', result.stderr)
         self.assertEqual(self.active.read_bytes(), b'ORIGINAL ACTIVE IMAGE\n')
         self.assertEqual(list(self.boot.glob('.datashur-*')), [])
         self.assert_lock_available()
@@ -1911,10 +1963,62 @@ fi
 
 
 class FixtureLifecycleTests(SubreaperTestCase):
+
     def set_up_subreaper(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+
+    def test_guardian_without_pidfds_observes_exit_cancellation_and_timeout(self):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        with mock.patch.object(os, 'pidfd_open', create=True,
+                               side_effect=OSError(errno.ENOSYS, 'no pidfds')):
+            with subprocess.Popen([sys.executable, '-c', 'raise SystemExit(23)']) as worker:
+                self.assertEqual(wait_for_worker(worker.pid, read_end, 5), 'exit')
+                self.assertEqual(worker.wait(timeout=5), 23)
+            with subprocess.Popen(['cat'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as worker:
+                self.assertEqual(wait_for_worker(worker.pid, read_end, .03), 'timeout')
+                os.write(write_end, b'x')
+                self.assertEqual(wait_for_worker(worker.pid, read_end, 5), 'cancel')
+                worker.stdin.close()
+
+    def test_process_observation_distinguishes_exit_from_reap(self):
+        blocked = PermissionError(errno.EPERM, 'blocked')
+        for mode, setting in (
+                ('available', nullcontext()),
+                ('open denied', mock.patch.object(os, 'pidfd_open', create=True, side_effect=blocked)),
+                ('signal denied', mock.patch.object(signal, 'pidfd_send_signal', create=True, side_effect=blocked))):
+            with self.subTest(mode=mode), setting, subprocess.Popen(
+                    ['cat'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as child:
+                with watch_process(child.pid) as exited, watch_process(child.pid, reaped=True) as reaped:
+                    self.assertFalse(exited())
+                    self.assertFalse(reaped())
+                    child.kill()
+                    observed = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                    self.assertEqual(observed.si_status, signal.SIGKILL)
+                    self.assertTrue(exited(1))
+                    self.assertFalse(reaped(), 'a zombie still has a process identity')
+                    self.assertEqual(child.wait(timeout=5), -signal.SIGKILL)
+                    self.assertTrue(reaped(1))
+
+    def test_unexpected_pidfd_error_is_reported(self):
+        with mock.patch.object(os, 'pidfd_open', create=True,
+                               side_effect=OSError(errno.EMFILE, 'file table exhausted')):
+            with self.assertRaises(OSError) as raised, optional_pidfd(os.getpid()):
+                pass
+            self.assertEqual(raised.exception.errno, errno.EMFILE)
+
+    def test_capture_without_pidfd_drains_both_pipes_and_waits_for_exit(self):
+        command = ('import os, time; os.write(1, b"x" * 131072); os.write(2, b"y" * 131072); '
+                   'os.close(1); os.close(2); time.sleep(.1); raise SystemExit(23)')
+        with mock.patch.object(os, 'pidfd_open', create=True,
+                               side_effect=OSError(errno.ENOSYS, 'no pidfds')):
+            result = run_fixture_command([sys.executable, '-c', command], timeout=5)
+        self.assertEqual(result.returncode, 23)
+        self.assertEqual(result.stdout, 'x' * 131072)
+        self.assertEqual(result.stderr, 'y' * 131072)
 
     def test_second_interrupt_during_handler_restore_keeps_first(self):
         first = KeyboardInterrupt('first')
@@ -1969,12 +2073,12 @@ class FixtureLifecycleTests(SubreaperTestCase):
                         self.assertLess(time.monotonic(), deadline, 'fixture did not start')
                         time.sleep(.01)
                     worker_pid, child_pid = map(int, marker.read_text().split())
-                    with os.fdopen(os.pidfd_open(worker_pid), 'rb') as worker_fd, \
-                            os.fdopen(os.pidfd_open(child_pid), 'rb') as child_fd:
+                    with watch_process(worker_pid) as worker_exited, watch_process(child_pid) as descendant_exited:
                         proc.send_signal(signal.SIGSTOP)
                         helper.finish_guardian(proc, grace=.2 if wedged else 2)
                         self.assertEqual(proc.returncode, 1)
-                        self.assertEqual(len(select.select([worker_fd, child_fd], [], [], 0)[0]), 2)
+                        self.assertTrue(worker_exited(), 'guardian left the worker running')
+                        self.assertTrue(descendant_exited(), 'guardian left the detached child running')
                         self.assertEqual(self.direct_children(), initial_children, 'guardian abandoned zombies')
                 finally:
                     proc.stdin.close()
@@ -2021,12 +2125,12 @@ class FixtureLifecycleTests(SubreaperTestCase):
                 self.assertLess(time.monotonic(), deadline, 'fixture did not announce readiness')
                 time.sleep(.01)
             pid, lock_name = json.loads(marker.read_text())
-            with open(lock_name, 'rb') as lock, os.fdopen(os.pidfd_open(pid), 'rb', buffering=0) as leader:
+            with open(lock_name, 'rb') as lock, watch_process(pid) as leader_exited:
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 runner.terminate()
                 self.assertEqual(runner.wait(timeout=5), -signal.SIGTERM)
-                self.assertTrue(select.select([leader], [], [], 5)[0], 'paused fixture outlived its runner')
+                self.assertTrue(leader_exited(5), 'paused fixture outlived its runner')
                 probe = subprocess.run(['flock', '-w', '5', str(lock.fileno())],
                                        pass_fds=(lock.fileno(),), timeout=7)
                 self.assertEqual(probe.returncode, 0, 'orphan still holds the lock')

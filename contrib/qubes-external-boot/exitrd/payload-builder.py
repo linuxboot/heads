@@ -9,6 +9,7 @@ Reviewed upstream: dracut-ng tag 103 dracut.sh, dracut-init.sh and modules
 
 import argparse
 from bisect import bisect_left
+from collections import deque
 import hashlib
 import json
 import os
@@ -188,9 +189,9 @@ def implicit_directory(sorted_names, directory):
 
 def resolve_entry(entries, name, allow_missing=False, *, sorted_names=None):
     """Resolve links inside the archive, with no host-filesystem resolution."""
-    pending, resolved, visits = name.lstrip("/").split("/"), [], 0
+    pending, resolved, visits = deque(name.lstrip("/").split("/")), [], 0
     while pending:
-        component = pending.pop(0)
+        component = pending.popleft()
         if component in ("", "."):
             continue
         if component == "..":
@@ -222,7 +223,7 @@ def resolve_entry(entries, name, allow_missing=False, *, sorted_names=None):
                 raise BuildError("Invalid link target")
             if target.startswith("/"):
                 resolved = []
-            pending = target.split("/") + pending
+            pending.extendleft(reversed(target.split("/")))
         else:
             if entry and pending and not stat.S_ISDIR(entry.mode):
                 raise UntraversablePath("Archive path traverses a non-directory: " + candidate)
@@ -286,10 +287,29 @@ def validate_standard_systemd_config(entries):
         raise BuildError("Generated systemd.conf does not point to the included systemd-udevd ELF")
 
 
+def non_directory_descendants(entries, sorted_names):
+    """Collect only invalid members, preserving validation in archive order."""
+    blocked = set()
+    for name in sorted_names:
+        if name in blocked or stat.S_ISDIR(entries[name].mode):
+            continue
+        if name == ".":
+            return set(sorted_names)
+        # All descendants form a contiguous range. Skip blocked ancestors
+        # above so each invalid name is visited only once in this loop.
+        prefix = name + "/"
+        index = bisect_left(sorted_names, prefix)
+        while index < len(sorted_names) and sorted_names[index].startswith(prefix):
+            blocked.add(sorted_names[index])
+            index += 1
+    return blocked
+
+
 def validate_paths(entries, *, sorted_names=None):
     if sorted_names is None:
         sorted_names = sorted(entries)
     validate_standard_systemd_config(entries)
+    blocked = non_directory_descendants(entries, sorted_names)
     allowed_roots = {"bin", "sbin", "lib", "lib64", "usr", "etc", "var", "run", "dev", "proc", "sys", "sysroot", "root", "tmp", "oldroot", "oldsys", "log"}
     etc_files = {"etc/passwd", "etc/group", "etc/mtab", "etc/os-release", "etc/initrd-release", "etc/ld.so.cache", "etc/fstab", METADATA, CHECKSUMS, EMERGENCY_POLICY, SYSTEMD_CONFIG}
     forbidden_parts = {"luks", "secret.key", "header.img", "crypttab", "shadow", "gshadow", "machine-id", "ssh", "gnupg", ".ssh", ".gnupg"}
@@ -301,12 +321,8 @@ def validate_paths(entries, *, sorted_names=None):
             if kind != stat.S_IFDIR:
                 raise BuildError("Archive root is not a directory")
             continue
-        # cpio may create implicit directories, but cannot extract through a
-        # regular file or a symlink already present at an ancestor.
-        for parent in PurePosixPath(name).parents:
-            ancestor = entries.get(str(parent))
-            if ancestor is not None and not stat.S_ISDIR(ancestor.mode):
-                raise BuildError("Archive member has a non-directory ancestor: " + name)
+        if name in blocked:
+            raise BuildError("Archive member has a non-directory ancestor: " + name)
         parts = name.split("/")
         if set(parts) & forbidden_parts or parts[0] == "home" or (parts[0] == "root" and len(parts) > 1):
             raise BuildError("Forbidden sensitive pathname: " + name)

@@ -14,6 +14,11 @@ import time
 import unittest
 from unittest import mock
 
+if __package__:
+    from .fork_fixture import wait_for_crash, watch_process
+else:
+    from fork_fixture import wait_for_crash, watch_process
+
 BASE = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('publication_under_test', BASE / 'integrate.py')
 M = importlib.util.module_from_spec(SPEC)
@@ -38,11 +43,6 @@ class PublicationTests(unittest.TestCase):
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
 
     def kill_install_at(self, boundary):
-        if __package__:
-            from .fork_fixture import wait_for_crash
-        else:
-            from fork_fixture import wait_for_crash
-
         def interrupted_install():
             try:
                 if boundary == 'staged':
@@ -94,7 +94,7 @@ def stalled():
     temporary = ready.with_suffix('.tmp')
     temporary.write_text(str(os.getpid()))
     temporary.replace(ready)
-    signal.pause()
+    os.read(0, 1)  # EOF also releases this fixture if its runner dies unexpectedly.
 waitpid = os.waitpid
 def record_reap(pid, options):
     child, status = waitpid(pid, options)
@@ -106,8 +106,7 @@ signal.signal(signal.SIGTERM, signal.SIG_DFL)
 wait_for_crash(stalled, 'inert wait')
 """
         proc = subprocess.Popen([sys.executable, '-B', '-c', script, str(marker), str(receipt),
-                                 str(BASE / 'tests')], start_new_session=True)
-        handle = None
+                                 str(BASE / 'tests')], start_new_session=True, stdin=subprocess.PIPE)
         try:
             deadline = time.monotonic() + 5
             while not marker.exists():
@@ -115,24 +114,17 @@ wait_for_crash(stalled, 'inert wait')
                     self.fail('stalled child did not report readiness')
                 time.sleep(.01)
             child = int(marker.read_text())
-            handle = os.pidfd_open(child)
-            proc.terminate()
-            self.assertEqual(proc.wait(timeout=5), -signal.SIGTERM)
-            self.assertTrue(receipt.is_file(), 'runner did not reap its own child')
-            self.assertEqual(receipt.read_text(), f'{proc.pid} {child} {-signal.SIGKILL}')
-            with self.assertRaises(ProcessLookupError, msg='parent exited before reaping child'):
-                signal.pidfd_send_signal(handle, 0)
+            with watch_process(child, reaped=True) as child_reaped:
+                proc.terminate()
+                self.assertEqual(proc.wait(timeout=5), -signal.SIGTERM)
+                self.assertTrue(receipt.is_file(), 'runner did not reap its own child')
+                self.assertEqual(receipt.read_text(), f'{proc.pid} {child} {-signal.SIGKILL}')
+                self.assertTrue(child_reaped(), 'parent exited before reaping child')
         finally:
+            proc.stdin.close()
             if proc.returncode is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
-            if handle is not None:
-                try:
-                    signal.pidfd_send_signal(handle, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                finally:
-                    os.close(handle)
 
     def test_interrupted_wait_does_not_signal_an_already_reaped_installer(self):
         waitpid = os.waitpid

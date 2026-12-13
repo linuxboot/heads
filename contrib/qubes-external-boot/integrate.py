@@ -174,7 +174,7 @@ def deferred_spawn_signals(*, preserve_error=False):
                 signal.signal(signum, defer)
         yield dispatch_pending
     except BaseException:
-        # A candidate keeps its original build error through scratch cleanup.
+        # Keep the original build or verification error through candidate cleanup.
         # Other callers deliver a fresh cancellation even during error recovery.
         try:
             restore()
@@ -247,7 +247,7 @@ def query_output(process, timeout, *, stop_at_exit=False, check_signals=None, de
                         errors.extend(data[:VERIFIER_ERROR_LIMIT + 1 - len(errors)])
 
 
-def query(argv, timeout=30, *, maintenance_lock_fd=None, supervised=False, operation=None):
+def query(argv, timeout=30, *, maintenance_lock_fd=None, supervised=False, operation=None, check_signals=None):
     # A supervised verifier keeps its readers in this exclusive process group.
     # Other commands retain the graceful separate-session cleanup contract.
     process = None
@@ -255,7 +255,9 @@ def query(argv, timeout=30, *, maintenance_lock_fd=None, supervised=False, opera
         # Install before acquiring the child, retaining the same handlers until
         # after reaping it. Dispatch only during normal capture (at most .05 s
         # between checks), never while entering or performing bounded cleanup.
-        with deferred_spawn_signals() as check_signals:
+        scope = deferred_spawn_signals() if check_signals is None else nullcontext(check_signals)
+        with scope as check_signals:
+            check_signals()
             try:
                 process = subprocess.Popen(argv, env=SAFE_ENV, stdin=subprocess.DEVNULL,
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -790,8 +792,9 @@ def guarded(argv, log, *, maintenance_lock_fd=None, check_signals=None):
             raise BuildNotStopped(f'Could not confirm that build process group {proc.pid} exited.')
 
 
-def maintenance_guard(kernel, *, for_build=False):
-    query(['/bin/bash', '-c', GUARD, 'exitrd-guard', kernel], timeout=60, operation='Maintenance preflight')
+def maintenance_guard(kernel, *, for_build=False, check_signals=None):
+    query(['/bin/bash', '-c', GUARD, 'exitrd-guard', kernel], timeout=60, operation='Maintenance preflight',
+          check_signals=check_signals)
     if for_build:
         # Older recognized common.sh versions validate RAM itself. Check its
         # child independently before allocating scratch there, even on a bind
@@ -867,22 +870,23 @@ def publish_report(receipt, result):
             temporary.unlink(missing_ok=True)
 
 
-def check_candidate(kernel, image, maintenance_lock_fd):
+def check_candidate(kernel, image, maintenance_lock_fd, *, check_signals=None):
     check_components()
-    maintenance_guard(kernel)
+    maintenance_guard(kernel, check_signals=check_signals)
     with checked_image_hash(image, kernel) as original_digest:
         query(['/bin/bash', '-c', HEADER_VERIFY, 'exitrd-header-verify', kernel], timeout=120,
-              maintenance_lock_fd=maintenance_lock_fd, operation='Candidate header verification')
+              maintenance_lock_fd=maintenance_lock_fd, operation='Candidate header verification',
+              check_signals=check_signals)
         verifier = ['/usr/bin/python3', '-I', str(LIB / 'candidate-verify.py'),
                     '--image', str(image), '--kernel', kernel, '--supervised']
         if maintenance_lock_fd is not None:
             verifier += ['--maintenance-lock-fd', str(maintenance_lock_fd)]
         result = json.loads(query(verifier, timeout=240, supervised=True, maintenance_lock_fd=maintenance_lock_fd,
-                                  operation='Exitrd payload verification'))
+                                  operation='Exitrd payload verification', check_signals=check_signals))
         if not valid_report(result, kernel) or result['image_sha256'] != original_digest:
             raise IntegrationError('Invalid verifier report.')
         check_components()
-        maintenance_guard(kernel)
+        maintenance_guard(kernel, check_signals=check_signals)
     return result
 
 
@@ -895,25 +899,25 @@ def still_owns_image(fd, image):
 
 def verify(kernel, *, maintenance_lock_fd=None, built_image_fd=None):
     image, receipt = kernel_paths(kernel)
-    try:
+    if built_image_fd is None:
+        # Standalone verification never owns the image.
         result = check_candidate(kernel, image, maintenance_lock_fd)
-        if built_image_fd is not None and not still_owns_image(built_image_fd, image):
-            raise IntegrationError('This build no longer owns the candidate.')
-    except BaseException:
-        # Only candidate supplies a descriptor for its own build. A standalone
-        # verify always leaves the image in place; both entry points hold the locks.
-        if built_image_fd is not None:
-            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+    else:
+        # Share one queue with the readers so cancellation still reaches their
+        # wait loops, but a second signal cannot interrupt the cleanup handoff.
+        with deferred_spawn_signals(preserve_error=True) as check_signals:
             try:
-                if still_owns_image(built_image_fd, image):
-                    image.unlink(missing_ok=True)
-            except OSError:
-                print('Could not discard the failed trial image; inspect it before rebuilding.', file=sys.stderr)
-            finally:
-                # Deliver queued signals after cleanup and preserve the original failure.
-                with suppress(KeyboardInterrupt):
-                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-        raise
+                result = check_candidate(kernel, image, maintenance_lock_fd, check_signals=check_signals)
+                if not still_owns_image(built_image_fd, image):
+                    raise IntegrationError('This build no longer owns the candidate.')
+                check_signals()
+            except BaseException:
+                try:
+                    if still_owns_image(built_image_fd, image):
+                        image.unlink(missing_ok=True)
+                except OSError:
+                    print('Could not discard the failed trial image; inspect it before rebuilding.', file=sys.stderr)
+                raise
     # A verified image can retry a report write without rebuilding.
     publish_report(receipt, result)
     print(json.dumps(result, indent=2))

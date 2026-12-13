@@ -111,7 +111,11 @@ class LocalUpdateTests(unittest.TestCase):
                 self.stack.enter_context(mock.patch.object(M, 'DATASHUR_FILES', sources))
             if tag == 'previous':
                 self.stack.enter_context(mock.patch.object(M, 'PREVIOUS_COMMON', sources['common.sh'], create=True))
-        self.versions['published-r36'] = self.versions['reviewed-r6-hardened'] | {
+        self.versions['published-f8f745e'] = self.versions['reviewed-r6-hardened'] | {
+            ds['datashur-maint']: b'# published f8f745e maintenance CLI\n',
+            ds['module-setup.sh']: b'# published f8f745e datashur module\n',
+        }
+        self.versions['published-r36'] = self.versions['published-f8f745e'] | {
             ds['datashur-maint']: b'# published R36 maintenance CLI\n',
         }
         profiles = []
@@ -595,13 +599,88 @@ class LocalUpdateTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), original)
 
     def test_published_r36_upgrade_preserves_its_backup_and_rolls_back_in_order(self):
-        original = self.snapshot()
         published = {**self.exitrd, 'candidate-verify.py': '# published R36 verifier\n'}
+        self.assert_published_migration('published-r36', published, 'R36_EXITRD_HASHES')
+
+    def test_f8_update_preserves_installed_files_and_prior_backup_on_ordered_rollback(self):
+        published = {**self.exitrd, 'payload-builder.py': '# previous builder\n'}
+        self.assert_published_migration('published-f8f745e', published, 'F8_EXITRD_HASHES')
+
+    def test_builder_only_upgrade_preserves_earlier_backup_and_ordered_rollback(self):
+        original = self.snapshot()
+        prior = {**self.exitrd, 'payload-builder.py': '# previous builder\n'}
+        with mock.patch.object(M.core, 'FILES', prior):
+            M.apply(self.backup)
+        installed = self.snapshot()
+        manifest = self.backup / 'manifest.json'
+        saved = manifest.read_bytes()
+        newer = M.BACKUP_ROOT / 'builder-update'
+        hashes = {name: digest(source.encode()) for name, source in prior.items()}
+        with mock.patch.object(M, 'F8_EXITRD_HASHES', hashes):
+            self.assertEqual(M.check()['state'], 'upgrade-available')
+            M.apply(newer)
+            self.assertEqual(M.check()['state'], 'current')
+            self.assertEqual({p for p, v in self.snapshot().items() if v != installed[p]},
+                             {M.core.LIB / 'payload-builder.py'})
+            self.assertEqual(manifest.read_bytes(), saved)
+            with self.assertRaisesRegex(M.core.IntegrationError, 'Another migration record'):
+                M.rollback(self.backup)
+            M.rollback(newer)
+            self.assertEqual(self.snapshot(), installed)
+            M.rollback(self.backup)
+            self.assertEqual(self.snapshot(), original)
+
+    def test_prior_builder_journal_rejects_newer_original_and_blocks_pending_update(self):
+        prior = {**self.exitrd, 'payload-builder.py': '# previous builder\n'}
+        with mock.patch.object(M.core, 'FILES', prior):
+            M.apply(self.backup)
+        installed = self.snapshot()
+        hashes = {name: digest(source.encode()) for name, source in prior.items()}
+        with mock.patch.object(M, 'F8_EXITRD_HASHES', hashes):
+            record = M.load_backup(self.backup)
+            record['state'] = 'applying'
+            M.write_record(self.backup, record)
+            with self.assertRaisesRegex(M.core.IntegrationError, 'Interrupted migration'):
+                M.apply(M.BACKUP_ROOT / 'blocked')
+            for p, data in M.core.targets().items():
+                record['files'][str(p)]['old'] = base64.b64encode(data).decode()
+            M.write_record(self.backup, record)
+            with self.assertRaisesRegex(M.core.IntegrationError, 'unsupported original inventory'):
+                M.rollback(self.backup)
+            self.assertEqual(self.snapshot(), installed)
+
+    def test_f8_journal_rejects_mixed_targets_and_a_future_original(self):
+        before = self.snapshot()
+        M.apply(self.backup)
+        record = json.loads((self.backup / 'manifest.json').read_bytes())
+        current = self.snapshot()
+        historical = self.versions['published-f8f745e']
+        cli, module = self.ds['datashur-maint'], self.ds['module-setup.sh']
+        record['files'][str(cli)]['new_sha256'] = digest(historical[cli])
+        hashes = {p.name: digest(b) for p, b in M.core.targets().items()}
+        hashes['payload-builder.py'] = digest(b'# previous builder\n')
+        record['files'][str(M.core.LIB / 'payload-builder.py')]['new_sha256'] = hashes['payload-builder.py']
+        with mock.patch.object(M, 'F8_EXITRD_HASHES', hashes):
+            M.write_record(self.backup, record)
+            with self.assertRaisesRegex(M.core.IntegrationError, 'complete current or historical'):
+                M.rollback(self.backup)
+            record['files'][str(module)]['new_sha256'] = digest(historical[module])
+            M.write_record(self.backup, record)
+            M.load_backup(self.backup)
+            for p, (data, _) in current.items():
+                record['files'][str(p)]['old'] = base64.b64encode(data).decode()
+            M.write_record(self.backup, record)
+            with self.assertRaisesRegex(M.core.IntegrationError, 'unsupported original inventory'):
+                M.rollback(self.backup)
+        self.assertNotEqual(before, current)
+        self.assertEqual(self.snapshot(), current)
+
+    def assert_published_migration(self, profile, published, hash_table):
+        original = self.snapshot()
         hashes = {name: digest(source.encode()) for name, source in published.items()}
-        old_sources = M.DATASHUR_FILES | {
-            'datashur-maint': self.versions['published-r36'][self.ds['datashur-maint']].decode(),
-        }
-        old_profiles = [dict(p, name='reviewed-r6-hardened') if p['name'] == 'published-r36' else p
+        old_sources = M.DATASHUR_FILES | {n: self.versions[profile][self.ds[n]].decode()
+                                          for n in ('datashur-maint', 'module-setup.sh')}
+        old_profiles = [dict(p, name='reviewed-r6-hardened') if p['name'] == profile else p
                         for p in M.core.BASELINE_PROFILES if p['name'] != 'reviewed-r6-hardened']
         with mock.patch.object(M.core, 'FILES', published), \
                 mock.patch.object(M, 'DATASHUR_FILES', old_sources), \
@@ -610,11 +689,16 @@ class LocalUpdateTests(unittest.TestCase):
         installed = self.snapshot()
         receipt = (self.backup / 'manifest.json').read_bytes()
         newer = M.BACKUP_ROOT / 'verifier-update'
-        with mock.patch.object(M, 'R36_EXITRD_HASHES', hashes):
+        with mock.patch.object(M, hash_table, hashes, create=True):
+            self.assertEqual(M.check()['profile'], profile)
             self.assertEqual(M.check()['state'], 'upgrade-available')
             M.apply(newer)
             self.assertEqual(M.check()['state'], 'current')
             self.assertEqual((self.backup / 'manifest.json').read_bytes(), receipt)
+            if profile == 'published-f8f745e':
+                self.assertEqual({p for p, value in self.snapshot().items() if value != installed[p]},
+                                 {self.ds['datashur-maint'], self.ds['module-setup.sh'],
+                                  M.core.LIB / 'payload-builder.py'})
             with self.assertRaisesRegex(M.core.IntegrationError, 'Another migration record'):
                 M.rollback(self.backup)
             M.rollback(newer)

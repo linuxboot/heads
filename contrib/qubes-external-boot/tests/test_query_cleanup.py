@@ -1,4 +1,5 @@
 """Real inert-process regressions for the controller's cancellation lifecycle."""
+from contextlib import ExitStack
 import errno
 import fcntl
 import importlib.util
@@ -6,7 +7,6 @@ import os
 from pathlib import Path
 import signal
 import shlex
-import select
 import subprocess
 import sys
 import tempfile
@@ -21,9 +21,9 @@ SPEC.loader.exec_module(M)
 
 
 if __package__:
-    from .fork_fixture import SubreaperTestCase
+    from .fork_fixture import SubreaperTestCase, child_exited, watch_process
 else:
-    from fork_fixture import SubreaperTestCase
+    from fork_fixture import SubreaperTestCase, child_exited, watch_process
 
 
 class QueryCleanupTests(SubreaperTestCase):
@@ -154,7 +154,8 @@ class QueryCleanupTests(SubreaperTestCase):
             ' return {}\n'
             'v.verify_candidate=verify\n'
             'sys.exit(v.main(["--image","inert","--kernel","inert","--supervised"]))\n')
-        processes, handles, retained_pids, events = [], [], [], []
+        processes, readers, events = [], {}, []
+        watches = ExitStack()
         existing_children = self.direct_children()
         real_popen, real_output = subprocess.Popen, M.query_output
         real_waitpid = os.waitpid
@@ -167,13 +168,11 @@ class QueryCleanupTests(SubreaperTestCase):
                 self.wait_for(lambda: marker.exists() and marker.read_text() and
                               reader_marker.exists() and reader_marker.read_text(), 'reader family not ready')
                 child = int(marker.read_text())
-                handles.append(os.pidfd_open(child))
-                retained_pids.append(child)
+                readers[child] = watches.enter_context(watch_process(child))
                 self.assertEqual(os.getpgid(child), process.pid)
                 if outcome == 'stopped':
                     reader_pid = int(reader_marker.read_text())
-                    handles.append(os.pidfd_open(reader_pid))
-                    retained_pids.append(reader_pid)
+                    readers[reader_pid] = watches.enter_context(watch_process(reader_pid))
                     os.kill(process.pid, signal.SIGSTOP)
                     timeout = .05
             else:
@@ -201,15 +200,12 @@ class QueryCleanupTests(SubreaperTestCase):
             self.assertIsNotNone(processes[0].returncode)
             self.assertLess(max(i for i, event in enumerate(events) if isinstance(event, tuple)),
                             events.index('reap'))
-            for handle in handles:
-                self.assertTrue(select.select([handle], [], [], 5)[0],
-                                'reader family survived the final group signal')
-            # Adopted zombies are dead and no longer retain the candidate fd.
-            for child in retained_pids:
+            for child, exited in readers.items():
+                self.assertTrue(exited(5), 'reader family survived the final group signal')
+                # Adopted zombies no longer retain the candidate fd.
                 self.assertEqual(list((Path('/proc') / str(child) / 'fd').glob('*')), [])
         finally:
-            for handle in handles:
-                os.close(handle)
+            watches.close()
             self.cleanup_fixture(processes, existing_children)
 
     def test_header_writer_keeps_inherited_lock_after_controller_is_killed(self):
@@ -306,7 +302,8 @@ class QueryCleanupTests(SubreaperTestCase):
             f'fd=os.open({str(lock)!r},os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX)\n'
             f'm.LIB=Path({str(self.root)!r}); m.HEADER_VERIFY=":"\n'
             'from contextlib import nullcontext\n'
-            'm.check_components=lambda:None; m.maintenance_guard=lambda k:None; m.checked_image_hash=lambda p,k:nullcontext("a"*64)\n'
+            'm.check_components=lambda:None; m.maintenance_guard=lambda k,check_signals=None:None\n'
+            'm.checked_image_hash=lambda p,k:nullcontext("a"*64)\n'
             'real_query = m.query\n'
             'def fixture_query(argv, **kwargs):\n'
             ' if argv[1:3] == ["-I", str(m.LIB / "candidate-verify.py")]:\n'
@@ -330,12 +327,16 @@ class QueryCleanupTests(SubreaperTestCase):
                         self.assertTrue(any(f.samefile(lock) for f in (Path('/proc') / str(pid) / 'fd').iterdir()))
                         with self.assertRaises(BlockingIOError):
                             fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    with os.fdopen(os.pidfd_open(pid), 'rb') as alive:
+                    with watch_process(pid) as exited:
                         if pid == child:
                             release.touch()
                         else:
-                            signal.pidfd_send_signal(alive.fileno(), signal.SIGKILL)
-                        self.assertTrue(select.select([alive], [], [], 5)[0], 'fixture did not exit')
+                            # The previous generation is dead. Only signal its adopted child,
+                            # whose PID this single-threaded subreaper keeps until the final reap.
+                            self.assertFalse(child_exited(pid), 'holder is not a live child of this test')
+                            self.assertFalse(exited(), 'original holder exited before the signal')
+                            os.kill(pid, signal.SIGKILL)
+                        self.assertTrue(exited(5), 'fixture did not exit')
                 fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             release.touch()
