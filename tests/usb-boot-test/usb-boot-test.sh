@@ -1009,7 +1009,7 @@ test_toggle_on_off() {
 	events_are $'set CONFIG_BOOT_USB_STORAGE n\n'
 }
 test_usb_removal_pause() {
-	local scenario=$1 expected=$2 expected_status=${3:-0} rc=0 input='\n'
+	local scenario=$1 expected=$2 expected_status=${3:-0} rc=0
 	local device="$TEST_FS/sys/devices/pci0000:00/usb2/2-1/block/sdb/sdb3"
 	export CONFIG_TPM=y CONFIG_BRAND_NAME=Test CONFIG_BOOT_USB_STORAGE=y CONFIG_BOOT_USB_REMOVE_PAUSE=y
 	export HEADS_TTY=/dev/tty HANDOFF_BOOT="$TEST_FS/boot"
@@ -1036,36 +1036,47 @@ STUB
 	dry-run) flags=(-i) ;;
 	load-failed) export TEST_LOAD_STATUS=1 ;;
 	unmount-failed) export TEST_UMOUNT_STATUS=1 ;;
-	eof) input='\004' ;;
 	esac
 	mkdir -p "$device"
 	ln -sfn "$device" "$TEST_FS/sys/dev/block/8:3"
 	touch "$HANDOFF_BOOT/"{xen,vmlinuz,initrd.img}
 	printf '10 1 8:3 / %s ro - ext4 /dev/sdb3 ro\n' "$HANDOFF_BOOT" > "$TEST_FS/proc/self/mountinfo"
 	if [[ $scenario == unknown || $scenario == dry-run ]]; then : > "$TEST_FS/proc/self/mountinfo"; fi
-	# Use a real terminal for confirmation. Ctrl-D gives read an EOF.
-	if [[ $scenario == term ]]; then
-		# Keep the PTY input open and signal the loader only once its prompt is visible.
+	if [[ $scenario == usb || $scenario == eof || $scenario == term ]]; then
+		# Start the loader only after an early Enter is readable on the PTY.
+		# Bash read -t 0 polls without consuming it.
 		coproc {
-			SHELL=/bin/sh timeout 10s script -qefc \
-				'echo $$ > "$WORK/handoff-pid"; exec bash "$WORK/kexec-boot.sh" -b "$HANDOFF_BOOT" -e "$HANDOFF_ENTRY"' /dev/null
+			SHELL=/bin/bash timeout 10s script -qefc '
+				echo $$ > "$WORK/handoff-pid"
+				tty > "$WORK/handoff-tty"
+				until IFS= read -r -t 0; do sleep 0.01; done
+				exec bash "$WORK/kexec-boot.sh" -b "$HANDOFF_BOOT" -e "$HANDOFF_ENTRY"
+			' /dev/null
 		}
-		local runner=$COPROC_PID output=${COPROC[0]} line
+		local runner=$COPROC_PID output=${COPROC[0]} input=${COPROC[1]} line
+		printf '\n\n' >&"$input"
 		while IFS= read -r line; do
 			printf '%s\n' "$line"
 			if [[ $line == *'Remove the USB boot drive'* ]]; then
-				kill -TERM "$(<"$WORK/handoff-pid")"
+				case $scenario in
+				usb)
+					if IFS= read -r -t 0 <"$(<"$WORK/handoff-tty")"; then
+						printf 'early Enter still queued\n' >> "$TEST_EVENTS"
+					fi
+					printf 'fresh Enter\n' >> "$TEST_EVENTS"
+					printf '\n' >&"$input"
+					;;
+				eof) printf '\004' >&"$input" ;;
+				term) kill -TERM "$(<"$WORK/handoff-pid")" ;;
+				esac
 			fi
 		done <&"$output" > "$WORK/console"
 		wait "$runner" || rc=$?
-	elif [[ $scenario == usb || $scenario == eof ]]; then
-		printf '%b' "$input" | timeout 10s script -qec \
-			'bash "$WORK/kexec-boot.sh" -b "$HANDOFF_BOOT" -e "$HANDOFF_ENTRY"' /dev/null > "$WORK/console" || rc=$?
 	else
 		HEADS_TTY=/dev/null bash "$WORK/kexec-boot.sh" -b "$HANDOFF_BOOT" -e "$HANDOFF_ENTRY" "${flags[@]}" > "$WORK/console" || rc=$?
 	fi
-	[[ $rc == "$expected_status" ]]
 	events_are "$expected"
+	[[ $rc == "$expected_status" ]]
 	if [[ $scenario == dry-run ]]; then
 		grep -Fxq "$HANDOFF_BOOT/initrd.img" "$WORK/console"
 	fi
@@ -1162,7 +1173,7 @@ for scenario in usb internal disabled storage-off non-xen dry-run unknown load-f
 	reset_fixture
 	expected_status=0
 	case $scenario in
-	usb) expected="$loaded"$'umount\nkexec -e\n' ;;
+	usb) expected="$loaded"$'umount\nfresh Enter\nkexec -e\n' ;;
 	internal|disabled|storage-off|non-xen) expected="$loaded"$'kexec -e\n' ;;
 	dry-run) expected='' ;;
 	unknown) expected=$'fatal\n'; expected_status=71 ;;

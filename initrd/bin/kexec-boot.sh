@@ -236,6 +236,8 @@ if [[ $pause_for_usb == y ]]; then
 	confirm_usb_removal() {
 		local reply
 		[[ -t 0 ]] || return 1
+		# Discard keys queued while loading Xen before asking for a fresh Enter.
+		while IFS= read -r -t 0.01 -n 1 reply; do :; done
 		printf '\n/boot is unmounted. Remove the USB boot drive, then press Enter to start Xen.\n' || return 1
 		while IFS= read -r reply; do
 			[[ -z $reply ]] && return 0

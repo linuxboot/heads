@@ -68,10 +68,11 @@ The cases check:
 * Both GUIs offer the removal pause when USB boot storage is enabled. For a
   Xen boot from USB, the handoff test runs `kexec-boot.sh` with a recording
   `kexec` and a test terminal. It checks the order of loading, TPM finalization,
-  unmounting and starting Xen. A failed unmount or an end-of-input at the
-  prompt stops the handoff. Other cases cover an internal boot disk, disabled
-  settings, a non-Xen entry, an initramfs path query and failures to identify
-  the mount or load the image.
+  unmounting and starting Xen. The test queues Enter before loading and checks
+  that the prompt waits for a fresh Enter. EOF or TERM at the prompt unloads
+  the staged image. A failed unmount stops the handoff. Other cases cover an
+  internal boot disk, disabled settings, a non-Xen entry, an initramfs path
+  query and failures to identify the mount or load the image.
 * The actual configuration setters and merge function preserve the setting in
   the temporary config files. Separate GUI processes read the previous toggle,
   updates replace rather than duplicate the setting, and unrelated values survive.
