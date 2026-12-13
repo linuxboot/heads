@@ -1653,6 +1653,10 @@ confirm_totp() {
 
 reseal_tpm_disk_decryption_key() {
 	TRACE_FUNC
+	if [ "$CONFIG_TPM" != "y" ]; then
+		DEBUG "Skipping TPM disk key reseal: TPM is disabled"
+		return 0
+	fi
 	local GPG_KEY_COUNT
 	if tpm_reset_required; then
 		WARN "Cannot reseal TPM disk decryption key while TPM state is marked invalid. Reset the TPM first (Options -> TPM/TOTP/HOTP Options -> Reset the TPM)."
