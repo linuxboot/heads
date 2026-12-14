@@ -1015,10 +1015,21 @@ STATUS_LINE="$(_choose_status_line "$FAST_PATH" "$ADD_SOURCE")"
 paramsdir="/media/kexec_iso/$ISO_PATH"
 check_config "$paramsdir"
 
+_expand_iso_param_vars() {
+	local _val="$1" _dlr='$'
+	_val=$(replace_literal "$_val" "${_dlr}{ISO_PATH}" "$ISO_PATH")
+	_val=$(replace_literal "$_val" "${_dlr}ISO_PATH" "$ISO_PATH")
+	_val=$(replace_literal "$_val" "${_dlr}{DEV_UUID}" "$DEV_UUID")
+	_val=$(replace_literal "$_val" "${_dlr}DEV_UUID" "$DEV_UUID")
+	_val=$(replace_literal "$_val" "${_dlr}{DEV}" "$DEV")
+	_val=$(replace_literal "$_val" "${_dlr}DEV" "$DEV")
+	printf '%s\n' "$_val"
+}
+
 ADD_FILE=/tmp/kexec/kexec_iso_add.txt
 if [ -r "$ADD_FILE" ]; then
 	NEW_ADD=$(cat "$ADD_FILE")
-	ADD=$(eval "echo \"$NEW_ADD\"")
+	ADD=$(_expand_iso_param_vars "$NEW_ADD")
 	DEBUG "Step 6: user config overrides ADD: $ADD"
 fi
 STATUS "Setting boot parameters"
@@ -1027,7 +1038,7 @@ DEBUG "Step 6: ISO kernel argument additions: $ADD"
 REMOVE_FILE=/tmp/kexec/kexec_iso_remove.txt
 if [ -r "$REMOVE_FILE" ]; then
 	NEW_REMOVE=$(cat "$REMOVE_FILE")
-	REMOVE=$(eval "echo \"$NEW_REMOVE\"")
+	REMOVE=$(_expand_iso_param_vars "$NEW_REMOVE")
 fi
 DEBUG "Step 6: ISO kernel argument suppressions: $REMOVE"
 STATUS_OK "Boot parameters set"
