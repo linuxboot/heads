@@ -1,0 +1,58 @@
+--- a/archival/libarchive/Kbuild.src	2021-01-01 10:52:27.000000000 +0000
++++ b/archival/libarchive/Kbuild.src	2026-12-11 09:24:05.153420934 +0000
+@@ -46,7 +46,7 @@
+ lib-$(CONFIG_DPKG_DEB)                  += $(DPKG_FILES)
+ 
+ lib-$(CONFIG_AR)                        += get_header_ar.o unpack_ar_archive.o
+-lib-$(CONFIG_CPIO)                      += get_header_cpio.o
++lib-$(CONFIG_CPIO)                      += get_header_cpio.o unsafe_prefix.o
+ lib-$(CONFIG_TAR)                       += get_header_tar.o unsafe_prefix.o
+ lib-$(CONFIG_FEATURE_TAR_TO_COMMAND)    += data_extract_to_command.o
+ lib-$(CONFIG_LZOP)                      += lzo1x_1.o lzo1x_1o.o lzo1x_d.o
+--- a/archival/libarchive/get_header_cpio.c	2021-09-29 22:04:47.000000000 +0000
++++ b/archival/libarchive/get_header_cpio.c	2026-12-11 09:24:05.153595009 +0000
+@@ -67,14 +67,15 @@
+ 	file_header->name = xzalloc(namesize + 1);
+ 	/* Read in filename */
+ 	xread(archive_handle->src_fd, file_header->name, namesize);
+-	if (file_header->name[0] == '/') {
+-		/* Testcase: echo /etc/hosts | cpio -pvd /tmp
+-		 * Without this code, it tries to unpack /etc/hosts
+-		 * into "/etc/hosts", not "etc/hosts".
+-		 */
+-		char *p = file_header->name;
+-		do p++; while (*p == '/');
+-		overlapping_strcpy(file_header->name, p);
++	overlapping_strcpy(file_header->name, strip_unsafe_prefix(file_header->name));
++	while (strcmp(file_header->name, "..") == 0
++	 || is_suffixed_with(file_header->name, "/..")
++	) {
++		char *slash = strrchr(file_header->name, '/');
++		if (slash)
++			*slash = '\0';
++		else
++			file_header->name[0] = '\0';
+ 	}
+ 	archive_handle->offset += namesize;
+ 
+@@ -119,7 +120,8 @@
+ 	}
+ 	file_header->device = makedev(major, minor);
+ 
+-	if (archive_handle->filter(archive_handle) == EXIT_SUCCESS) {
++	if (file_header->name[0] != '\0'
++	 && archive_handle->filter(archive_handle) == EXIT_SUCCESS) {
+ 		archive_handle->action_data(archive_handle);
+ //TODO: run "echo /etc/hosts | cpio -pv /tmp" twice. On 2nd run:
+ //cpio: etc/hosts not created: newer or same age file exists
+@@ -148,6 +150,10 @@
+ 		hardlinks_t *make_me = archive_handle->cpio__hardlinks_to_create;
+ 
+ 		archive_handle->cpio__hardlinks_to_create = make_me->next;
++		if (make_me->name[0] == '\0') {
++			free(make_me);
++			continue;
++		}
+ 
+ 		memset(file_header, 0, sizeof(*file_header));
+ 		file_header->mtime = make_me->mtime;
