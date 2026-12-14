@@ -3901,45 +3901,51 @@ _build_final_cmdline() {
 	DEBUG "_build_final_cmdline: iso_params='$_iso_params'"
 
 	# Clean ADD: strip GRUB --- separator
-	_clean_add=$(echo "$_param_add" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g' | xargs)
+	_clean_add=$(_squeeze_spaces "$(printf '%s\n' "$_param_add" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g')")
 
 	# Apply REMOVE to ADD, ISO params, and Board ADD
 	for _remove_word in $_param_remove; do
 		_clean_add=" $_clean_add "
-		_clean_add="${_clean_add// $_remove_word / }"
+		_clean_add=$(replace_literal "$_clean_add" " $_remove_word " " ")
 		_iso_params=" $_iso_params "
-		_iso_params="${_iso_params// $_remove_word / }"
+		_iso_params=$(replace_literal "$_iso_params" " $_remove_word " " ")
 		_board_add=" $_board_add "
-		_board_add="${_board_add// $_remove_word / }"
+		_board_add=$(replace_literal "$_board_add" " $_remove_word " " ")
 	done
-	_clean_add=$(echo "${_clean_add# }" | xargs)
-	_iso_params=$(echo "${_iso_params# }" | xargs)
-	_board_add=$(echo "${_board_add# }" | xargs)
+	_clean_add=$(_squeeze_spaces "$_clean_add")
+	_iso_params=$(_squeeze_spaces "$_iso_params")
+	_board_add=$(_squeeze_spaces "$_board_add")
 	DEBUG "_build_final_cmdline: after remove on ADD='$_clean_add'"
 	DEBUG "_build_final_cmdline: after remove on iso='$_iso_params'"
 
 	# Combine: Heads ADD (prepended) + ISO originals
 	_combined="$_clean_add $_iso_params"
-	_combined=$(echo "$_combined" | xargs)
+	_combined=$(_squeeze_spaces "$_combined")
 	DEBUG "_build_final_cmdline: combined='$_combined'"
 
 	# Enforce ISO-finding keys: for each known key that Heads injects,
-	# replace all occurrences in _combined with the Heads value, then
-	# deduplicate (remove every occurrence, re-append once).
+	# deduplicate (remove every occurrence, then re-append the Heads value
+	# literally once without passing untrusted ISO paths into sed).
 	# Keys not in the injected list are left untouched.
 	for _iso_key in iso-scan/filename findiso img_dev img_loop iso live-media; do
-		_heads_value=$(echo "$_clean_add" | grep -oE "(^| )$_iso_key=[^ ]*" | head -1 | sed 's/^ //')
+		_heads_value=$(printf '%s\n' "$_clean_add" | grep -oE "(^| )$_iso_key=[^ ]*" | head -1 | sed 's/^ //') || true
 		if [ -n "$_heads_value" ]; then
 			DEBUG "_build_final_cmdline: enforcing $_iso_key -> '$_heads_value'"
-			_combined=$(echo "$_combined" | sed "s| $_iso_key=[^ ]*| $_heads_value|g")
-			_combined=$(echo "$_combined" | sed "s|^$_iso_key=[^ ]*|$_heads_value|")
 			_dedup_guard=0
-			while echo "$_combined" | grep -q " $_iso_key="; do
-				_combined=$(echo "$_combined" | sed "s| $_iso_key=[^ ]*||")
+			# Remove every " $_iso_key=<value>" occurrence from _combined.  The loop
+			# repeats because each sed pass deletes only one match; the 100-iteration
+			# guard is a backstop in case a future key ever gains sed metacharacters
+			# (the fixed key list has none today, so it terminates on its own).  After
+			# the loop and the line-anchored removal, the Heads value is re-appended
+			# literally ("_combined=$_combined $_heads_value") rather than interpolated
+			# into a sed replacement, so an ISO file name in $_heads_value carrying |,
+			# &, or sed control bytes can never be interpreted.
+			while printf '%s\n' "$_combined" | grep -q " $_iso_key="; do
+				_combined=$(printf '%s\n' "$_combined" | sed "s| $_iso_key=[^ ]*||")
 				_dedup_guard=$((_dedup_guard + 1))
 				[ "$_dedup_guard" -gt 100 ] && break
 			done
-			_combined=$(echo "$_combined" | sed "s|^$_iso_key=[^ ]*||")
+			_combined=$(printf '%s\n' "$_combined" | sed "s|^$_iso_key=[^ ]*||")
 			_combined="$_combined $_heads_value"
 			DEBUG "_build_final_cmdline: after enforce $_iso_key='$_combined'"
 		fi
@@ -3953,9 +3959,9 @@ _build_final_cmdline() {
 			*) _combined="$_combined $_add_word" ;;
 		esac
 	done
-	_combined=$(echo "$_combined" | xargs)
+	_combined=$(_squeeze_spaces "$_combined")
 	DEBUG "_build_final_cmdline: final='$_combined'"
-	echo "$_combined"
+	printf '%s\n' "$_combined"
 }
 
 # Show current MAC address
