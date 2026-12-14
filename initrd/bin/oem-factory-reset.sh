@@ -684,11 +684,13 @@ generate_checksums() {
 		fi
 	fi
 
-	# If HOTP is enabled from board config, create HOTP counter.
-	# This is independent of TPM: no-TPM boards store the counter in /boot.
-	if [ -x /bin/hotp_verification ]; then
-		## needs to exist for initial call to unseal-hotp.sh
-		echo "0" >/boot/kexec_hotp_counter
+	# Recreate HOTP counter on no-TPM boards after rm /boot/kexec* above.
+	# On TPM boards the HOTP counter lives in TPM NVRAM and is created during
+	# HOTP secret generation.
+	if [ -x /bin/hotp_verification ] && [ "$CONFIG_TPM" != "y" ]; then
+		create_hotp_counter
+		# create_hotp_counter leaves /boot read-only; remount rw for remaining steps.
+		mount -o remount,rw /boot || whiptail_error_die "Unable to mount /boot"
 	fi
 
 	# set default boot option only if no LUKS TPM Disk Unlock Key previously set
