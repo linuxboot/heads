@@ -59,10 +59,16 @@ whole USB disks with an actual read-only `mount` via
 
 ### cpio
 **BusyBox quirk**: Stops at first TRAILER. GNU reads past it and exits 2.
-Heads pattern: `cpio -i -d "${CPIO_ARGS[@]}" 2>/dev/null || true`.
+Heads pattern: `cpio -i -d "$CPIO_SAFE_FLAG" "$@" 2>/dev/null || true`.
 The `|| true` handles GNU's exit 2 on multi-segment archives.
 For multi-segment extraction, the TRAILER offset is pre-computed and
 dd limits cpio's input to exactly one segment.
+- `patches/busybox-1.36.1/0005-cpio-prevent-directory-traversal.patch`
+  makes BusyBox cpio strip leading `/` and `..` path components from
+  member names at extraction and print a warning; `cpio -t` omits
+  size-0 `nlink>1` hardlink entries from listings, so
+  `unpack_initramfs.sh` keeps a raw-header scan as the enforcement for
+  unpatched or flag-less cpio.
 
 ### dd
 Supports `if=`, `of=`, `bs=N`, `skip=N`, `count=N`, `status=none`.
@@ -168,6 +174,10 @@ Supports `c` (create), `x` (extract), `t` (list), `-z` (gzip), `-J` (xz), `-j` (
 ### tr
 Supports `-c` (complement), `-d` (delete), `-s` (squeeze repeats).
 Octal escapes (`\NNN`) work via `bb_process_escape_sequence()`.
+The GNU `[c*]` repeat form in set2 is GNU-only; BusyBox maps the set
+literally.  The cpio raw-header scan in `unpack_initramfs.sh` uses it
+(`'[X*]'`) and detection is verified correct on the built BusyBox 1.36.1
+under both mappings: printable header bytes are untouched either way.
 Heads usage: `tr "$cf1\n$cf2" "\n$cf2=" < "$img"` (extract-ikconfig pattern).
 
 ### unxz / xzcat / unlzma / lzcat / lzma
@@ -216,6 +226,14 @@ when `command -v` fails, matching `unpack_initramfs.sh`'s approach.
 
 ### wc
 Supports `-c` (bytes), `-l` (lines), `-w` (words), `-L` (longest line length).
+
+### xargs
+**BusyBox quirk:** strips intentional quotes from its input and exits
+nonzero on an unmatched apostrophe. Media-derived boot text is
+normalized with `_squeeze_spaces` (`initrd/etc/functions.sh`) rather
+than `xargs`, so a quoted kernel argument such as
+`acpi_osi="!Windows 2020"` keeps its quotes and an apostrophe in
+scanned text cannot kill a script running under `set -e`.
 
 ### xxd
 **BusyBox quirk:** `xxd -p` pads the last line to 60 columns with spaces.

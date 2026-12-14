@@ -6,7 +6,9 @@
 # This script implements ISO boot for Heads.  Execution order:
 #
 #   1. Signature verification  --  Check for .sig / .asc on the ISO file.
-#      Unsigned ISOs prompt the user before proceeding.
+#      Unsigned ISOs prompt the user before proceeding, unless Restricted
+#      Boot is enabled, in which case boot is refused ("Unsigned ISO boot
+#      not allowed with Restricted Boot.").
 #
 #   2. Mount ISO  --  Loopback-mount the ISO at /boot.
 #
