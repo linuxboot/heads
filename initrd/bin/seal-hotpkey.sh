@@ -67,6 +67,11 @@ query_pin_retries() {
 			eval "$var_name=\$counter"
 			return 0
 		fi
+		# NK3 reports "PIN is not set" before first Secrets app PIN setup.
+		if echo "$info" | grep -q "PIN is not set"; then
+			eval "$var_name="
+			return 0
+		fi
 		# Dongle is present but counter is missing — slot not configured.
 		DIE "$DONGLE_BRAND HOTP slot is not configured"
 	done
@@ -126,7 +131,11 @@ hotpkey_fw_display "$HOTP_TOKEN_INFO" "$DONGLE_BRAND"
 # prompt_message is already set for the device type (NK3 vs older), reuse it.
 show_pin_retries() {
 	query_pin_retries admin_pin_retries "$DONGLE_BRAND" 3
-	STATUS "$DONGLE_BRAND ${prompt_message} PIN retries remaining: $(pin_color "$admin_pin_retries")${admin_pin_retries}\033[0m"
+	if [ -n "$admin_pin_retries" ]; then
+		STATUS "$DONGLE_BRAND ${prompt_message} PIN retries remaining: $(pin_color "$admin_pin_retries")${admin_pin_retries}\033[0m"
+	else
+		STATUS "$DONGLE_BRAND ${prompt_message} PIN retries remaining: unknown"
+	fi
 }
 
 # Auto-try the factory default admin PIN only for a fresh OEM Key identity
@@ -138,6 +147,8 @@ gpg_user_name="$(gpg --list-keys --with-colons 2>/dev/null | grep -m 1 '^uid:' |
 admin_pin_status=1
 if ! printf '%s\n' "$gpg_user_name" | grep -Fq 'OEM Key' || [ "$((now_date - gpg_key_create_time))" -gt "$month_secs" ]; then
 	DEBUG "Not trying default PIN ($admin_pin): key_age=$(($((now_date - gpg_key_create_time)) / 86400))d, name='$gpg_user_name'"
+elif [ -z "$admin_pin_retries" ]; then
+	DEBUG "Not trying default PIN ($admin_pin): PIN retry counter unavailable"
 elif [ "$admin_pin_retries" -lt 3 ]; then
 	DEBUG "Not trying default PIN ($admin_pin): only $admin_pin_retries attempt(s) left"
 else
