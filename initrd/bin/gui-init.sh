@@ -394,6 +394,13 @@ EOF
 							# prompt_missing_gpg_key_action: 1 when the flag skips it or the user
 							# returns to the menu. The trailing [ flag = y ] accepts that 1 so the
 							# intentional ignore-mode skip is not surfaced to the caller as a failure.
+							# The gate's ignore-missing-boot path skipped signature validation and
+							# /boot is still not usable here, so the signature cannot be re-verified;
+							# refuse the reseal rather than let the helper mount /boot later and
+							# re-sign unverified content, mirroring the mounted branch's guard.
+							if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+								return 1
+							fi
 							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action || [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ]
 						fi
 					fi
@@ -662,6 +669,13 @@ update_hotp() {
 							# apply its own mount/policy (recovery with the flag unset, a documented
 							# return 1 under CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this
 							# status on this path, so no acceptance tail is needed.
+							# The gate's ignore-missing-boot path skipped signature validation and
+							# /boot is still not usable here, so the signature cannot be re-verified;
+							# refuse the reseal rather than let the helper mount /boot later and
+							# re-sign unverified content, mirroring the mounted branch's guard.
+							if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+								return 1
+							fi
 							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
 						fi
 					fi
@@ -1038,6 +1052,13 @@ show_tpm_totp_hotp_options_menu() {
 					# apply its own mount/policy (recovery with the flag unset, a documented
 					# return 1 under CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this
 					# status on this path, so no acceptance tail is needed.
+					# The gate's ignore-missing-boot path skipped signature validation and
+					# /boot is still not usable here, so the signature cannot be re-verified;
+					# refuse the reseal rather than let the helper mount /boot later and
+					# re-sign unverified content, mirroring the mounted branch's guard.
+					if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+						return 1
+					fi
 					reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
 				fi
 			fi
