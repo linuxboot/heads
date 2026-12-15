@@ -1192,7 +1192,7 @@ if [ "$rollback_preflight_failed" != "y" ]; then
 	# show the correct status.
 	update_totp && update_hotp
 
-	if [ "$HOTP" = "Success" ] && [ -n "$CONFIG_AUTO_BOOT_TIMEOUT" ]; then
+	if [ "$HOTP" = "Success" ] && [ -n "$CONFIG_AUTO_BOOT_TIMEOUT" ] && grep -q /boot /proc/mounts; then
 		prompt_auto_default_boot
 	fi
 fi
