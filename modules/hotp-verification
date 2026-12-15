@@ -6,11 +6,11 @@ modules-$(CONFIG_HOTPKEY) += hotp-verification
 hotp-verification_depends := libusb $(musl_dep)
 
 # v1.7 + non-released stuff under 1.7 version bump (Nitrokey will do PR to change this in the future and also fixes to Heads related to regression fixes under Heads)
-hotp-verification_version := 3af17164d48e51e49f1b6e455901ecc7da502b03
+hotp-verification_version := 53b6ef28c3648f5ee5244c0d586baa3518256cac
 hotp-verification_dir := hotp-verification-$(hotp-verification_version)
 hotp-verification_tar := nitrokey-hotp-verification-$(hotp-verification_version).tar.gz
 hotp-verification_url := https://github.com/Nitrokey/nitrokey-hotp-verification/archive/$(hotp-verification_version).tar.gz
-hotp-verification_hash := 4bc5660df6ab827b23e6ea137941782e51e4c5d531cbb185f5ce204852d883e8
+hotp-verification_hash := ddb928ee52a47ef677e5cc8bc1a02c99822e16e38d396f2a6a0fe8a0dfea0c2e
 
 hotp-verification_target := \
 	$(MAKE_JOBS) \
