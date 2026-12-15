@@ -26,8 +26,21 @@ INITRAMFS_ARCHIVE="$1"
 DEST_DIR="$2"
 shift
 shift
-# rest of args go to cpio, can specify filename patterns
-CPIO_ARGS=("$@")
+# Remaining positional parameters "$@" go to cpio as optional filename patterns.
+
+CPIO_SAFE_FLAG=""
+if cpio --help 2>&1 | grep -q -- '--no-absolute-filenames'; then
+	CPIO_SAFE_FLAG="--no-absolute-filenames"
+fi
+
+# Detect '..' path components in raw newc/crc (070701/070702) cpio headers,
+# including nlink>1 size=0 hardlink entries that BusyBox 'cpio -t' omits and
+# filenames containing control characters.
+cpio_stream_has_dotdot() {
+	tr '\001-\037\177-\377' '[X*]' |
+		strings -n 112 |
+		grep -qE '07070[12][0-9a-fA-F]{104}(/*\.\.(/|$)|.*/\.\.(/|$))'
+}
 
 # Consume zero bytes, the first nonzero byte read (if any) is repeated on stdout
 consume_zeros() {
@@ -49,7 +62,11 @@ unpack_cpio() {
 		# GNU cpio exits non-zero when trailing data follows the TRAILER entry
 		# in a concatenated multi-segment archive.  BusyBox cpio ignores it.
 		# Accept either exit code  --  extraction was successful either way.
-		cpio -i -d "${CPIO_ARGS[@]}" 2>/dev/null || true
+		if [ -n "$CPIO_SAFE_FLAG" ]; then
+			cpio -i -d "$CPIO_SAFE_FLAG" "$@" 2>/dev/null || true
+		else
+			cpio -i -d "$@" 2>/dev/null || true
+		fi
 	)
 }
 
@@ -59,11 +76,40 @@ unpack_first_segment() {
 	unpack_archive="$1"
 	dest_dir="$2"
 	rest_archive="$3"
+	shift 3
 
 	mkdir -p "$dest_dir"
 
 	# peek the beginning of the file to determine what type of content is next
 	magic="$(dd if="$unpack_archive" bs=6 count=1 status=none 2>/dev/null | tohex_plain)"
+
+	# When using BusyBox cpio (no --no-absolute-filenames flag), scan raw cpio
+	# headers before extracting so untrusted ISO initramfs archives with '..'
+	# entries cannot traverse out of $dest_dir into the Heads rootfs.
+	if [ -z "$CPIO_SAFE_FLAG" ]; then
+		case "$magic" in
+		303730373031* | 303730373032*)
+			if cpio_stream_has_dotdot <"$unpack_archive"; then
+				DIE "Refusing initramfs archive with '..' path traversal"
+			fi
+			;;
+		1f8b* | 1f9e*)
+			if (gunzip <"$unpack_archive" 2>/dev/null || true) | cpio_stream_has_dotdot; then
+				DIE "Refusing initramfs archive with '..' path traversal"
+			fi
+			;;
+		fd37*)
+			if (unxz <"$unpack_archive" 2>/dev/null || true) | cpio_stream_has_dotdot; then
+				DIE "Refusing initramfs archive with '..' path traversal"
+			fi
+			;;
+		28b5*)
+			if (zstd-decompress -d <"$unpack_archive" 2>/dev/null || zstd -d <"$unpack_archive" 2>/dev/null || true) | cpio_stream_has_dotdot; then
+				DIE "Refusing initramfs archive with '..' path traversal"
+			fi
+			;;
+		esac
+	fi
 
 	# read this segment of the archive, then write the rest to the next file
 	(
@@ -88,26 +134,24 @@ unpack_first_segment() {
 				# TRAILER namesize is always 11 ("TRAILER!!!\0") and filesize
 				# is 0.  Entry size = ROUNDUP(110 + 11, 4) = 124 bytes.
 				_seg_end=$((_trailer_off + 124))
-				dd bs="$_seg_end" count=1 status=none 2>/dev/null | (
-					cd "$dest_dir" && cpio -i -d "${CPIO_ARGS[@]}" 2>/dev/null
-				) || true
+				dd bs="$_seg_end" count=1 status=none 2>/dev/null | unpack_cpio "$@" || true
 				cat || true
 			else
-				unpack_cpio
+				unpack_cpio "$@"
 				cat || true
 			fi
 			;;
 		1f8b* | 1f9e*) # gzip
 			DEBUG "archive segment $magic: gzip"
-			gunzip | unpack_cpio
+			gunzip | unpack_cpio "$@"
 			;;
 		fd37*) # xz
 			DEBUG "archive segment $magic: xz"
-			unxz | unpack_cpio
+			unxz | unpack_cpio "$@"
 			;;
 		28b5*) # zstd
 			DEBUG "archive segment $magic: zstd"
-			(zstd-decompress -d 2>/dev/null || zstd -d 2>/dev/null || true) | unpack_cpio
+			(zstd-decompress -d 2>/dev/null || zstd -d 2>/dev/null || true) | unpack_cpio "$@"
 			;;
 		*) # unknown
 			DIE "Can't decompress initramfs archive, unknown type: $magic"
@@ -152,7 +196,7 @@ trap 'rm -f "$rest_archive" "$next_segment"' EXIT
 
 # Break when there is no remaining data
 while [ -s "$next_archive" ]; do
-	unpack_first_segment "$next_archive" "$DEST_DIR" "$rest_archive"
+	unpack_first_segment "$next_archive" "$DEST_DIR" "$rest_archive" "$@"
 	mv "$rest_archive" "$next_segment"
 	# next_archive and next_segment point to the same file after the mv;
 	# keep them in sync so both reference the correct current segment.

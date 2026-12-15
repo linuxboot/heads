@@ -2935,6 +2935,52 @@ detect_boot_device() {
 	return 1
 }
 
+# Collapse runs of whitespace to a single space and trim leading/trailing
+# spaces without interpreting quotes or backslashes (unlike xargs, which
+# strips quotes and fails on unmatched apostrophes).
+_squeeze_spaces() {
+	printf '%s' "$1" | tr '\t\n' '  ' | tr -s ' ' | sed -e 's/^ //' -e 's/ $//'
+	printf '\n'
+}
+
+# replace_literal HAYSTACK NEEDLE REPLACEMENT
+#   Print HAYSTACK to stdout with every literal occurrence of NEEDLE replaced
+#   by REPLACEMENT.  Matching is byte-identical: no regex, no glob, no eval,
+#   so NEEDLE and REPLACEMENT are always inert text.  An empty NEEDLE is a
+#   no-op (returns HAYSTACK unchanged); that guard is what lets the case/loop
+#   below terminate, since a zero-length match would otherwise loop forever.
+#   The loop exists because ${var%%pat} and ${var#pat} can each split off only
+#   the FIRST match of a fixed string per expansion; each pass therefore
+#   removes one occurrence and re-runs until none remain.  Only parameter
+#   expansion is used, never regex or eval, so untrusted text in any argument
+#   stays inert.
+replace_literal() {
+	local _rl_str="$1" _rl_needle="$2" _rl_repl="$3" _rl_out="" _rl_prefix
+	[ -z "$_rl_needle" ] && { printf '%s\n' "$_rl_str"; return 0; }
+	while :; do
+		case "$_rl_str" in
+			*"$_rl_needle"*)
+				_rl_prefix=${_rl_str%%"$_rl_needle"*}
+				_rl_out="${_rl_out}${_rl_prefix}${_rl_repl}"
+				_rl_str=${_rl_str#*"$_rl_needle"}
+				;;
+			*)
+				printf '%s\n' "${_rl_out}${_rl_str}"
+				return 0
+				;;
+		esac
+	done
+}
+
+# Print a parsed boot entry with unresolved GRUB variable references
+# (${name} or $name) removed and whitespace squeezed.  Boot configs on USB
+# media and ISOs are untrusted, so the entry must never be passed to eval:
+# "$(...)" or backticks in a menu title or kernel line would run as root.
+strip_boot_entry_vars() {
+	_squeeze_spaces "$(printf '%s\n' "$1" |
+		sed -e 's/\$[{][A-Za-z_][A-Za-z0-9_]*[}]//g' -e 's/\$[A-Za-z_][A-Za-z0-9_]*//g')"
+}
+
 scan_boot_options() {
 	TRACE_FUNC
 	local bootdir config option_file
@@ -3855,45 +3901,51 @@ _build_final_cmdline() {
 	DEBUG "_build_final_cmdline: iso_params='$_iso_params'"
 
 	# Clean ADD: strip GRUB --- separator
-	_clean_add=$(echo "$_param_add" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g' | xargs)
+	_clean_add=$(_squeeze_spaces "$(printf '%s\n' "$_param_add" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g')")
 
 	# Apply REMOVE to ADD, ISO params, and Board ADD
 	for _remove_word in $_param_remove; do
 		_clean_add=" $_clean_add "
-		_clean_add="${_clean_add// $_remove_word / }"
+		_clean_add=$(replace_literal "$_clean_add" " $_remove_word " " ")
 		_iso_params=" $_iso_params "
-		_iso_params="${_iso_params// $_remove_word / }"
+		_iso_params=$(replace_literal "$_iso_params" " $_remove_word " " ")
 		_board_add=" $_board_add "
-		_board_add="${_board_add// $_remove_word / }"
+		_board_add=$(replace_literal "$_board_add" " $_remove_word " " ")
 	done
-	_clean_add=$(echo "${_clean_add# }" | xargs)
-	_iso_params=$(echo "${_iso_params# }" | xargs)
-	_board_add=$(echo "${_board_add# }" | xargs)
+	_clean_add=$(_squeeze_spaces "$_clean_add")
+	_iso_params=$(_squeeze_spaces "$_iso_params")
+	_board_add=$(_squeeze_spaces "$_board_add")
 	DEBUG "_build_final_cmdline: after remove on ADD='$_clean_add'"
 	DEBUG "_build_final_cmdline: after remove on iso='$_iso_params'"
 
 	# Combine: Heads ADD (prepended) + ISO originals
 	_combined="$_clean_add $_iso_params"
-	_combined=$(echo "$_combined" | xargs)
+	_combined=$(_squeeze_spaces "$_combined")
 	DEBUG "_build_final_cmdline: combined='$_combined'"
 
 	# Enforce ISO-finding keys: for each known key that Heads injects,
-	# replace all occurrences in _combined with the Heads value, then
-	# deduplicate (remove every occurrence, re-append once).
+	# deduplicate (remove every occurrence, then re-append the Heads value
+	# literally once without passing untrusted ISO paths into sed).
 	# Keys not in the injected list are left untouched.
 	for _iso_key in iso-scan/filename findiso img_dev img_loop iso live-media; do
-		_heads_value=$(echo "$_clean_add" | grep -oE "(^| )$_iso_key=[^ ]*" | head -1 | sed 's/^ //')
+		_heads_value=$(printf '%s\n' "$_clean_add" | grep -oE "(^| )$_iso_key=[^ ]*" | head -1 | sed 's/^ //') || true
 		if [ -n "$_heads_value" ]; then
 			DEBUG "_build_final_cmdline: enforcing $_iso_key -> '$_heads_value'"
-			_combined=$(echo "$_combined" | sed "s| $_iso_key=[^ ]*| $_heads_value|g")
-			_combined=$(echo "$_combined" | sed "s|^$_iso_key=[^ ]*|$_heads_value|")
 			_dedup_guard=0
-			while echo "$_combined" | grep -q " $_iso_key="; do
-				_combined=$(echo "$_combined" | sed "s| $_iso_key=[^ ]*||")
+			# Remove every " $_iso_key=<value>" occurrence from _combined.  The loop
+			# repeats because each sed pass deletes only one match; the 100-iteration
+			# guard is a backstop in case a future key ever gains sed metacharacters
+			# (the fixed key list has none today, so it terminates on its own).  After
+			# the loop and the line-anchored removal, the Heads value is re-appended
+			# literally ("_combined=$_combined $_heads_value") rather than interpolated
+			# into a sed replacement, so an ISO file name in $_heads_value carrying |,
+			# &, or sed control bytes can never be interpreted.
+			while printf '%s\n' "$_combined" | grep -q " $_iso_key="; do
+				_combined=$(printf '%s\n' "$_combined" | sed "s| $_iso_key=[^ ]*||")
 				_dedup_guard=$((_dedup_guard + 1))
 				[ "$_dedup_guard" -gt 100 ] && break
 			done
-			_combined=$(echo "$_combined" | sed "s|^$_iso_key=[^ ]*||")
+			_combined=$(printf '%s\n' "$_combined" | sed "s|^$_iso_key=[^ ]*||")
 			_combined="$_combined $_heads_value"
 			DEBUG "_build_final_cmdline: after enforce $_iso_key='$_combined'"
 		fi
@@ -3907,9 +3959,9 @@ _build_final_cmdline() {
 			*) _combined="$_combined $_add_word" ;;
 		esac
 	done
-	_combined=$(echo "$_combined" | xargs)
+	_combined=$(_squeeze_spaces "$_combined")
 	DEBUG "_build_final_cmdline: final='$_combined'"
-	echo "$_combined"
+	printf '%s\n' "$_combined"
 }
 
 # Show current MAC address
