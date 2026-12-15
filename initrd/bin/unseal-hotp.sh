@@ -56,7 +56,7 @@ fi
 # Truncate the secret if it is longer than the maximum HOTP secret
 truncate_max_bytes 20 "$HOTP_SECRET"
 
-if ! hotp "$hotp_counter_value" <"$HOTP_SECRET"; then
+if ! hotp_code=$(hotp "$hotp_counter_value" <"$HOTP_SECRET"); then
 	shred -n 10 -z -u "$HOTP_SECRET" 2>/dev/null
 	fail_unseal 'Unable to compute HOTP hash?' || exit 1
 fi
@@ -64,5 +64,8 @@ fi
 shred -n 10 -z -u "$HOTP_SECRET" 2>/dev/null
 
 increment_hotp_counter "$hotp_counter_value" > /dev/null || DIE "Unable to increment hotp counter"
+
+# we do not always check the rc. so we we only write the code to stdout after everything succeeded.
+echo -n "$hotp_code"
 
 exit 0
