@@ -2211,9 +2211,15 @@ create_hotp_counter() {
 		# nvreadpublic exits nonzero both when the index is absent and when
 		# it cannot be inspected, so capture stderr: only the TPM handle
 		# error confirms absence. Any other failure must not reach
-		# counter_delete with the index state unknown.
+		# counter_delete with the index state unknown. An exit 0 with no
+		# output is equally an uninspected index: refuse rather than delete.
 		if existing_attrs="$(tpm2 nvreadpublic "0x$TPM2_HOTP_COUNTER_ID" 2>"$nvread_err")"; then
 			existing_attrs="$(echo "$existing_attrs" | tr '[:upper:]' '[:lower:]')"
+			if [ -z "$existing_attrs" ]; then
+				DEBUG "nvreadpublic exited 0 with no attributes for TPM index 0x$TPM2_HOTP_COUNTER_ID; not removing the existing counter"
+				rm -f "$PCR_FILE" "$nvread_err" 2>/dev/null
+				DIE "Unable to inspect the attributes of TPM index 0x$TPM2_HOTP_COUNTER_ID (nvreadpublic returned no data); the existing counter was not removed. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+			fi
 			if [ -n "$existing_attrs" ] &&
 				echo "$existing_attrs" | grep -q "authwrite" &&
 				! echo "$existing_attrs" | grep -q "policywrite"; then
