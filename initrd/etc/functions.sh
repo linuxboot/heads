@@ -2177,7 +2177,10 @@ seal_tpm1_hotp_counter() {
 	hotp_counter_value="$1"
 	echo "$hotp_counter_value" > "$HOTP_COUNTER_FILE" || DIE "Unable to write hotp counter value to tmp file"
 	INFO "TPM: Reading PCR values for HOTP counter sealing policy"
-	read_totp_pcr "$PCR_FILE"
+	if ! read_totp_pcr "$PCR_FILE"; then
+		rm -f "$PCR_FILE" 2>/dev/null
+		DIE "Unable to read TPM PCR values for the HOTP counter; it was not sealed to TPM1 NVRAM. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
+	fi
 	if ! tpmr.sh seal "$HOTP_COUNTER_FILE" "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$PCR_FILE" "$TPM_SIZE" ""; then
 		DIE "Unable to increment HOTP counter to TPM1 NVRAM; reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
 	fi
@@ -2308,7 +2311,10 @@ increment_hotp_counter() {
 		local TPM2_HOTP_COUNTER_ID PCR_FILE
 		TPM2_HOTP_COUNTER_ID=11fe23d
 		PCR_FILE="/tmp/secret/pcrf.bin"
-		read_totp_pcr "$PCR_FILE"
+		if ! read_totp_pcr "$PCR_FILE"; then
+			rm -f "$PCR_FILE" 2>/dev/null
+			DIE "Unable to read TPM PCR values for the HOTP counter; it was not incremented. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+		fi
 		DEBUG "increment_tpm_counter: TPM2 incrementing HOTP counter $TPM2_HOTP_COUNTER_ID"
 		if ! (
 			set -o pipefail
