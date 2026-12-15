@@ -770,8 +770,10 @@ reprovision_smartcard_from_backup() {
 				# Counter references are invalid once the TPM is re-owned;
 				# drop the stale rollback file so kexec-sign-config.sh -r
 				# creates a fresh counter instead of trying to increment a
-				# dead one. The primary-handle hash is refreshed by
-				# update_checksums() before signing.
+				# dead one. kexec_primhdl_hash.txt is obsolete (the
+				# primary-handle hash feature was removed);
+				# kexec-sign-config.sh no longer signs it and purges it
+				# after a successful re-sign.
 				rm -f /boot/kexec_rollback.txt /boot/kexec_primhdl_hash.txt 2>/dev/null
 			else
 				WARN "Unable to reset TPM: $(tail -n 1 /tmp/tpm_reset_err 2>/dev/null | fold -s)"

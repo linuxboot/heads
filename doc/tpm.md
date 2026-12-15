@@ -490,6 +490,196 @@ To verify that a new board's coreboot config matches the expected RoT:
 
 ---
 
+## TPM NV index allocation
+
+TPM2 NV indices live in one flat 24-bit namespace, 0x01000000–0x01FFFFFF
+(`HR_NV_INDEX`); there is no architectural sub-division. The TCG
+[Registry of Reserved TPM Handles and Localities](https://www.trustedcomputinggroup.org/resources/documents/registry)
+(v1.9, Table 2) defines *conventional* blocks:
+
+| Block | Range |
+| --- | --- |
+| TPM / manufacturer | 0x01000000–0x013FFFFF |
+| Platform | 0x01400000–0x017FFFFF |
+| Owner | 0x01800000–0x01BFFFFF |
+| Endorsement | 0x01C00000–0x01C07FFF |
+| OEM | 0x01C10000–0x01C3FFFF |
+
+Table 4 of the registry lists the manufacturer block as "Unclaimed" (no
+TCG-registered user), and the registry states normatively: "The TPM does not
+enforce the conventional usage (i.e., bits 23-00)". TPM 2.0 Part 2 §13.1
+removed the old entity table as "a convention and not an architectural
+element". The ranges are a collision-management convention only — see
+[NV index selection](#nv-index-selection) for how this affects the random
+rollback counter index.
+
+Fixed indices chosen by other ecosystem software (relevant when picking a
+fixed index to avoid collisions):
+
+- Windows: 0x01820000–0x0188FFFF (Registry Table 4)
+- systemd: 0x01D10200–0x01D105FF (see
+  [systemd's NV index assignments](https://systemd.io/TPM2_NVINDEX_ASSIGNMENTS))
+- tpm2-totp: 0x018094AF
+  ([README](https://github.com/tpm2-software/tpm2-totp); Owner block — the
+  precedent for software-chosen fixed indices)
+
+Heads' own allocations:
+
+| Index/space | TPM | Purpose | Defined in |
+| --- | --- | --- | --- |
+| 0x011FE23D | 2.0 NV counter (nt=1, 8 bytes) | HOTP counter, fixed index (PR #2277) | `initrd/etc/functions.sh` `create_hotp_counter` |
+| 0x4D47 | 1.2 NVRAM (312 B sealed blob) | TOTP/HOTP secret | `initrd/bin/seal-totp.sh`, `initrd/bin/unseal-hotp.sh` |
+| 0x505A | 1.2 NVRAM (312 B sealed blob) | HOTP counter value (PR #2277) | `initrd/etc/functions.sh` `seal_tpm1_hotp_counter` |
+| 0x3 | 1.2 NVRAM (312 B sealed blob) | disk unlock key | `initrd/bin/kexec-seal-key.sh` |
+| random 0x1xxxxxx | 2.0 NV counter | rollback counters; the random id is stored in /boot/kexec_rollback.txt | `initrd/bin/tpmr.sh` `counter_create` |
+
+Notes:
+
+- The HOTP counter must use a **fixed** index: PR #2277 removed the /boot
+  dependency that previously stored the id, so a generated index would have
+  nowhere to persist. Where the counter is stored on each platform is
+  documented in [security-model.md](security-model.md) ("HOTP (Reverse
+  HOTP)") and is not repeated here.
+- Collisions fail closed: `tpm2 nvdefine` on an existing index returns
+  TPM_RC_NV_DEFINED (0x14C), and `create_hotp_counter()` in
+  `initrd/etc/functions.sh` DIEs with actionable messages on both the
+  define failure and a created-index mismatch.
+- TPM1.2 spaces: 0x505A is a plain TCG-space index (T=P=U=D=0, purview 0),
+  below the group-reserved base 0x00010000 and clear of the documented
+  blocks (0x0000F000–0x0000F003 cert block; TSS 0x00011100; PC 0x00011200;
+  SERVER/MOBILE/PERIPHERAL 0x00011300–0x00011500) — the same fixed-space
+  convention Heads already ships for 0x4D47 and 0x3.
+
+---
+
+## NV capacity: limits per TPM variant
+
+Query commands:
+
+- TPM2: `tpm2 getcap properties-fixed`, `tpm2 getcap properties-variable`
+- TPM1.2 (`TPM_GetCapability` subcaps): `TPM_CAP_NV_LIST` (0x0D),
+  `TPM_CAP_PROP_MAX_NV_AVAILABLE` (0x123), `TPM_CAP_PROP_MAX_COUNTERS`
+  (0x10F), `TPM_CAP_PROP_COUNTERS` (0x10C),
+  `TPM_CAP_PROP_ACTIVE_COUNTER` (0x122)
+
+Capacity-relevant TPM 2.0 properties (fixed properties sit at the PT_FIXED
+0x100 base):
+
+| Property | Meaning |
+| --- | --- |
+| TPM_PT_NV_COUNTERS_MAX (0x116) | maximum *number* of NV indices allowed to be counters |
+| TPM_PT_NV_INDEX_MAX (0x117) | maximum *size* of one NV index (not a count) |
+| TPM_PT_NV_BUFFER_MAX (0x12C) | maximum data in one NV write |
+| TPM_PT_HR_NV_INDEX (0x202, variable) | NV indices defined right now |
+| TPM_PT_NV_COUNTERS (0x20A) / TPM_PT_NV_COUNTERS_AVAIL (0x20B, variable) | estimates of counter indices still definable |
+
+No property reports total or free NV bytes: exhaustion surfaces only as
+TPM_RC_NV_SPACE (0x14B) from `nvdefine`.
+
+Per-variant limits:
+
+| Variant | NV memory | Counters | Per-op/size limits | Notes |
+| --- | --- | --- | --- | --- |
+| Infineon SLB9665 (dTPM 2.0) | 7206 B free NV | up to 8 NV counters | ≤768 B per NV read/write | datasheet |
+| Infineon SLB9635 (dTPM 1.2) | 3 KB free NV | max 8 monotonic counters | 1280 B I/O | TT1.2 Databook V1.5 Table 10-1 |
+| Google CR50 (GSC 2.0) | NV_MEMORY_SIZE 11980 (~12 KB shared; cr50 docs note actual available NV RAM is less than half) | no value cap found | MAX_NV_INDEX_SIZE 2048, MAX_NV_BUFFER_SIZE 1024 | full NV command set (see CR50 section below) |
+| Google Ti50 (GSC 2.0) | same class as CR50 — verify on hardware via `tpm2 getcap properties-fixed` | — | — | |
+
+Sources (per row):
+
+- SLB9665: [Infineon datasheet Rev 1.2](https://www.infineon.com/assets/row/public/documents/30/49/infineon-data-sheet-slb9665-2.0-rev1.2-ds-en.pdf)
+- SLB9635: [TT 1.2 Databook V1.5, Table 10-1](https://theretroweb.com/chip/documentation/tpm-slb-9635-tt-677ff923b9233502019127.pdf)
+- CR50: cr50 fork [Implementation.h](https://chromium.googlesource.com/chromiumos/third_party/tpm2/+/refs/heads/master/Implementation.h);
+  "the actual nvram size available to the TPM is less than half of this" —
+  [cr50 nvmem commit](https://chromium.googlesource.com/chromiumos/platform/ec/+/37784e1e868fc9c722a80dbf1179a72782c87056)
+- Ti50: no published constants page; verify on hardware
+
+---
+
+## Monotonic counters: max value and end-of-life behavior
+
+- **Width**: TPM2 NV counters (`nt=1`) are exactly 8 bytes — `nvdefine`
+  with any other size returns TPM_RC_SIZE. The value domain is UINT64.
+- **There is no "maximum reached" error.** The full TPM2_RC_NV_* set has no
+  max-value code (NV_RANGE 0x146, NV_SIZE 0x147, NV_LOCKED 0x148,
+  NV_AUTHORIZATION 0x149, NV_UNINITIALIZED 0x14A, NV_SPACE 0x14B,
+  NV_DEFINED 0x14C). NV_Increment's documented errors are only:
+  TPM_RC_ATTRIBUTES (index is not a counter), TPM_RC_NV_AUTHORIZATION,
+  TPM_RC_NV_LOCKED. The TCG reference implementation increments unchecked
+  (`countValue++`); at 0xFFFFFFFFFFFFFFFF the counter wraps to 0 silently.
+  `tpm2 nvincrement` has no max handling either (it reports the tool error
+  "Failed to increment NV counter at index 0x%X" with the ESYS rc on real
+  errors only).
+- **Initialization anti-rollback**: a newly defined counter is initialized
+  to the highest value of any counter *ever* defined in the TPM (reference
+  `NvDynamic.c`: the max is kept in an NV end-of-list marker, updated
+  whenever a counter index is deleted; on startup the TPM scans for it;
+  with no active counters it uses the previous largest value). The cr50
+  fork is identical (dedicated `s_maxCountAddr` NV slot). This is why
+  deleting and redefining the Heads HOTP counter index does not reset it —
+  confirmed on hardware (NovaCustom nv4x_adl, PR #2277 testing: counter
+  deleted at 10, recreated, first increment returned 11).
+- **TPM2_Clear does not reset the max tracking**: Clear flushes owner NV
+  through the same delete path, which records the running max first; only
+  vendor pre-install initialization zeroes it. Counter monotonicity
+  therefore survives flash, owner clear, and delete/redefine — by design.
+- **Reaching the max is a non-event in practice**: Heads' HOTP counter
+  grows +2 per reseal; exhausting UINT64 requires ~9.2×10^18 reseals. If a
+  wrap ever occurred, Heads would surface it as a dongle verification
+  mismatch (fail-closed) — the HOTP root of trust is the dongle's own
+  monotonic counter (see [security-model.md](security-model.md), "HOTP
+  (Reverse HOTP)").
+- Heads' realistic failure modes are all fail-closed with actionable
+  messages: `create_hotp_counter()` in `initrd/etc/functions.sh` DIEs on
+  a define collision and on a created-index mismatch, and
+  `increment_hotp_counter()` DIEs on an increment failure
+  (auth/write-locked) pointing at the GUI TPM reset.
+- TPM1.2 native counters (used by Heads' rollback counter):
+  TPM_COUNTER_VALUE carries a UINT32 TPM_ACTUAL_COUNT (max 0xFFFFFFFF);
+  the reference/libtpms implementations also increment unchecked. TPM1.2
+  CreateCounter derives the new counter's value from the previous maximum
+  (same anti-rollback property). Heads' TPM1.2 HOTP path deliberately uses
+  no native counter — TPM 1.2 cannot increment two different monotonic
+  counters during one boot, so the HOTP counter is a userspace-incremented
+  value inside the sealed blob at 0x505A (see
+  [security-model.md](security-model.md)).
+
+References:
+
+- TCG TPM 2.0 Library,
+  [Part 2: Structures (v184)](https://trustedcomputinggroup.org/wp-content/uploads/Trusted-Platform-Module-2.0-Library-Part-2-Version-184_pub.pdf)
+  (NV structures) and
+  [Part 3: Commands (v184)](https://trustedcomputinggroup.org/wp-content/uploads/Trusted-Platform-Module-2.0-Library-Part-3-Version-184_pub.pdf)
+  (NV_Increment)
+- TCG, [Registry of Reserved TPM Handles and Localities, v1.9](https://cdn.trustedcomputinggroup.org/production/Registry_Of_Reserved_TPM_2_Handles_And_Localities_V1_9_pub_5c0230eca2.pdf)
+  ([landing page](https://www.trustedcomputinggroup.org/resources/documents/registry))
+- TCG reference implementation
+  ([github.com/TrustedComputingGroup/TPM](https://github.com/TrustedComputingGroup/TPM)):
+  [NvDynamic.c](https://github.com/TrustedComputingGroup/TPM/blob/main/TPMCmd/tpm/src/subsystem/NvDynamic.c),
+  [NV_Increment.c](https://github.com/TrustedComputingGroup/TPM/blob/main/TPMCmd/tpm/src/command/NVStorage/NV_Increment.c),
+  [Clear.c](https://github.com/TrustedComputingGroup/TPM/blob/main/TPMCmd/tpm/src/command/Hierarchy/Clear.c)
+- ChromiumOS cr50 tpm2 fork
+  ([chromium.googlesource.com/chromiumos/third_party/tpm2](https://chromium.googlesource.com/chromiumos/third_party/tpm2/+/refs/heads/master/)):
+  [NV.c](https://chromium.googlesource.com/chromiumos/third_party/tpm2/+/refs/heads/master/NV.c),
+  [NV_DefineSpace.c](https://chromium.googlesource.com/chromiumos/third_party/tpm2/+/refs/heads/master/NV_DefineSpace.c),
+  [Implementation.h](https://chromium.googlesource.com/chromiumos/third_party/tpm2/+/refs/heads/master/Implementation.h)
+- tpm2-tss [tss2_tpm2_types.h](https://github.com/tpm2-software/tpm2-tss/blob/master/include/tss2/tss2_tpm2_types.h)
+  (TPM2_RC_NV_* and TPM_PT_* values)
+- tpm2-tools
+  ([github.com/tpm2-software/tpm2-tools](https://github.com/tpm2-software/tpm2-tools)):
+  [tools/tpm2_nvincrement.c](https://github.com/tpm2-software/tpm2-tools/blob/master/tools/tpm2_nvincrement.c)
+- libtpms [src/tpm12/tpm_counter.c](https://github.com/stefanberger/libtpms/blob/master/src/tpm12/tpm_counter.c)
+  (TPM1.2 unchecked increment)
+- edk2 [Tpm12.h](https://github.com/tianocore/edk2/blob/master/MdePkg/Include/IndustryStandard/Tpm12.h)
+  (TPM_ACTUAL_COUNT, TPM 1.2 capability subcaps)
+- TPM 1.2 Part 2 §5.13,
+  [TPM Main Part 2 rev 116](https://trustedcomputinggroup.org/wp-content/uploads/TPM-Main-Part-2-TPM-Structures_v1.2_rev116_01032011.pdf)
+  (TPM_COUNTER_VALUE)
+- Infineon [SLB9665 datasheet](https://www.infineon.com/assets/row/public/documents/30/49/infineon-data-sheet-slb9665-2.0-rev1.2-ds-en.pdf)
+  and [SLB9635 TT 1.2 Databook V1.5](https://theretroweb.com/chip/documentation/tpm-slb-9635-tt-677ff923b9233502019127.pdf)
+
+---
+
 ## CR50 TPM (Google) — command limitations
 
 Google's CR50 is a microcontroller-based TPM 2.0 implementation used on

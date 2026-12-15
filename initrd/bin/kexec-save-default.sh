@@ -34,7 +34,6 @@ paramsdir="${paramsdir%%/}"
 TMP_MENU_FILE="/tmp/kexec/kexec_menu.txt"
 ENTRY_FILE="$paramsdir/kexec_default.$index.txt"
 HASH_FILE="$paramsdir/kexec_default_hashes.txt"
-PRIMHASH_FILE="$paramsdir/kexec_primhdl_hash.txt"
 KEY_DEVICES="$paramsdir/kexec_key_devices.txt"
 KEY_LVM="$paramsdir/kexec_key_lvm.txt"
 
@@ -291,17 +290,6 @@ done
 	cp "$bootdir/kexec_initrd_crypttab_overrides.txt" "$stagedir/"
 DEBUG "Seeded $stagedir with existing config files from $paramsdir"
 
-if [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
-	if [ -f /tmp/secret/primary.handle ]; then
-		DEBUG "Hashing TPM2 primary key handle..."
-		sha256sum /tmp/secret/primary.handle > "$stagedir/kexec_primhdl_hash.txt" ||
-			DIE "ERROR: Failed to Hash TPM2 primary key handle!"
-		DEBUG "TPM2 primary key handle hash written to $stagedir/kexec_primhdl_hash.txt"
-	else
-		DIE "ERROR: TPM2 primary key handle file does not exist!"
-	fi
-fi
-
 # Remove old kexec_default.*.txt from staging; new entry written below
 rm "$stagedir"/kexec_default.*.txt 2>/dev/null || true
 echo "$entry" >"$stagedir/kexec_default.$index.txt"
@@ -401,6 +389,17 @@ for f in "$stagedir"/*; do
 		mv "$f" "$paramsdir/$fname"
 	fi
 done
+# The primary-handle hash feature was removed; kexec-sign-config.sh
+# purges only its own staging copy, so remove the final-directory file
+# here, in the same success path that installs the new signature.
+# Keep the file when signing fails so the old signature still matches.
+rm -f "$paramsdir/kexec_primhdl_hash.txt" 2>/dev/null
+# cleanup outdated files that were never signed
+# on boards without a TPM we still use kexec_hotp_counter
+if [ "$CONFIG_TPM" = "y" ]; then
+	rm -f "$paramsdir/kexec_hotp_counter" 2>/dev/null
+fi
+rm -f "$paramsdir/kexec_hotp_key" 2>/dev/null
 DEBUG "Staged files from $stagedir moved to $paramsdir (crypttab overrides to $bootdir)"
 # switch back to ro mode
 mount -o ro,remount $paramsdev
