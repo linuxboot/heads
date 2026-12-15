@@ -2331,6 +2331,38 @@ increment_hotp_counter() {
 	return 0
 }
 
+# Roll the stored HOTP counter back by one, undoing a single
+# increment_hotp_counter call whose consumed code never advanced the dongle.
+# Takes the current stored counter value, mirroring increment_hotp_counter.
+# TPM2 boards store the counter in a monotonic NV counter that cannot be
+# decremented, so this fails there and the caller must handle the case.
+decrement_hotp_counter() {
+	TRACE_FUNC
+	local hotp_counter_value
+	if [ -z "${1+x}" ]; then
+		DIE "No HOTP counter value passed"
+	fi
+	hotp_counter_value="$((10#$1 - 1))"
+	if [ "$hotp_counter_value" -lt 0 ]; then
+		DIE "Unable to decrement HOTP counter below zero"
+	fi
+	if [ "$CONFIG_TPM" != "y" ]; then
+		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
+		mount -o remount,rw /boot
+		echo "$hotp_counter_value" > "$HOTP_COUNTER_BOOT" ||
+			DIE "Unable to update hotp counter file"
+		mount -o remount,ro /boot
+	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
+		# TPM2 NV counters only move forward; they cannot roll back.
+		DEBUG "decrement_hotp_counter: TPM2 HOTP counter is monotonic, cannot roll back"
+		return 1
+	else
+		# TPM1.2
+		seal_tpm1_hotp_counter "$hotp_counter_value"
+	fi
+	return 0
+}
+
 # Read the TPM counter value from the TPM.
 read_tpm_counter() {
 	TRACE_FUNC

@@ -402,6 +402,63 @@ EOF
 	fi
 }
 
+# Single-shot confirmation of a freshly generated HOTP secret.
+#
+# unseal-hotp.sh increments the stored counter before it returns the code, so
+# the increment is consumed before the check outcome is known.  A failed check
+# can therefore leave the stored counter one ahead of the dongle.  When the
+# failure proves the dongle never advanced, roll the stored counter back so it
+# matches the dongle again.  When the failure is ambiguous (the dongle may
+# have matched and advanced before the error), leave the stored counter alone:
+# rolling it back could leave it one BEHIND the dongle, which the dongle's
+# forward-only look-ahead window cannot recover, while a counter at most one
+# ahead is absorbed by the next successful verification.
+confirm_hotp_generation() {
+	TRACE_FUNC
+	local hotp_check_exit hotp_counter_value hotp_fail_reason
+	HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh)
+	if [ -z "$HOTP" ]; then
+		# unseal-hotp.sh exits before its increment on failure, so the
+		# stored counter is unchanged and nothing needs rolling back.
+		DEBUG "confirm_hotp_generation: unseal failed; stored counter unchanged"
+		hotp_fail_reason="The newly generated HOTP secret could not be unsealed for confirmation.\n\nThe stored counter was not changed."
+	else
+		hotp_verification check "$HOTP" >/dev/null 2>&1
+		hotp_check_exit=$?
+		case "$hotp_check_exit" in
+		0)
+			HOTP="Success"
+			BG_COLOR_MAIN_MENU="normal"
+			return 0
+			;;
+		# The dongle provably did not advance: the code was never
+		# delivered (1, 7, 100), rejected before verification (2, 5, 6),
+		# or compared without a match (4).
+		1 | 2 | 4 | 5 | 6 | 7 | 100)
+			WARN "confirm_hotp_generation: check exit $hotp_check_exit; dongle did not advance"
+			if hotp_counter_value="$(HEADS_NONFATAL_UNSEAL=y read_hotp_counter)" &&
+				decrement_hotp_counter "$hotp_counter_value"; then
+				hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed, but the stored counter was rolled back to stay in sync with the $DONGLE_BRAND."
+			else
+				hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed. The stored counter could not be rolled back and is one step ahead of the $DONGLE_BRAND; its look-ahead window will absorb the difference on the next successful verification."
+			fi
+			;;
+		*)
+			# Exit 3 (unknown error), 8 (connection lost during the
+			# process), or anything else: the dongle may have matched
+			# and advanced.
+			WARN "confirm_hotp_generation: check exit $hotp_check_exit; dongle state unknown"
+			hotp_fail_reason="The confirmation check of the newly generated HOTP secret could not be completed. The $DONGLE_BRAND may or may not have advanced its counter, so the stored counter was left unchanged; it is either in sync or one step ahead, and the look-ahead window will absorb the difference on the next successful verification."
+			;;
+		esac
+	fi
+	HOTP="Unverified"
+	BG_COLOR_MAIN_MENU="warning"
+	whiptail_warning --title "HOTP Confirmation Failed" \
+		--msgbox "$hotp_fail_reason\n\nVerify again with 'Refresh TOTP/HOTP' in the main menu. If verification keeps failing, generate a new TOTP/HOTP secret (Options -> TPM/TOTP/HOTP Options -> Generate new TOTP/HOTP secret)." 0 80
+	return 1
+}
+
 update_hotp() {
 	TRACE_FUNC
 	HOTP="Unverified"
@@ -518,9 +575,7 @@ update_hotp() {
 				--yesno "This will erase your old secret and replace it with a new one!\n\nDo you want to proceed?" 0 80); then
 				if generate_totp_hotp; then
 					update_totp || true
-					HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh)
-					[ -n "$HOTP" ] && hotp_verification check "$HOTP" >/dev/null 2>&1 && HOTP="Success"
-					BG_COLOR_MAIN_MENU="normal"
+					confirm_hotp_generation
 					if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null || [ "$CONFIG_TPM" = "y" ]; then
 						# A TPM board with /boot not mountable still reseals:
 						# reseal_tpm_disk_decryption_key applies its own mount/policy
@@ -558,9 +613,7 @@ update_hotp() {
 				--yesno "This will erase your old secret and replace it with a new one!\n\nDo you want to proceed?" 0 80); then
 				if generate_totp_hotp; then
 					update_totp || true
-					HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh)
-					[ -n "$HOTP" ] && hotp_verification check "$HOTP" >/dev/null 2>&1 && HOTP="Success"
-					BG_COLOR_MAIN_MENU="normal"
+					confirm_hotp_generation
 					if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null || [ "$CONFIG_TPM" = "y" ]; then
 						# A TPM board with /boot not mountable still reseals:
 						# reseal_tpm_disk_decryption_key applies its own mount/policy
