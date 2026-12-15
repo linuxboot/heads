@@ -2357,7 +2357,7 @@ increment_hotp_counter() {
 # caller's shell and skip its look-ahead guidance.
 decrement_hotp_counter() {
 	TRACE_FUNC
-	local hotp_counter_value
+	local hotp_counter_value tmp_counter
 	if [ -z "${1+x}" ]; then
 		DIE "No HOTP counter value passed"
 	fi
@@ -2369,10 +2369,15 @@ decrement_hotp_counter() {
 	if [ "$CONFIG_TPM" != "y" ]; then
 		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
 		mount -o remount,rw /boot
-		if ! echo "$hotp_counter_value" > "${HOTP_COUNTER_BOOT}.tmp" \
-			|| ! mv -f "${HOTP_COUNTER_BOOT}.tmp" "$HOTP_COUNTER_BOOT"; then
+		tmp_counter=$(mktemp "${HOTP_COUNTER_BOOT}.XXXXXX") || {
+			DEBUG "decrement_hotp_counter: unable to create temp file for $HOTP_COUNTER_BOOT; the stored counter stays one step ahead"
+			mount -o remount,ro /boot
+			return 1
+		}
+		if ! echo "$hotp_counter_value" > "$tmp_counter" \
+			|| ! mv -f "$tmp_counter" "$HOTP_COUNTER_BOOT"; then
 			DEBUG "decrement_hotp_counter: unable to update $HOTP_COUNTER_BOOT; the stored counter stays one step ahead"
-			rm -f "${HOTP_COUNTER_BOOT}.tmp" 2>/dev/null
+			rm -f "$tmp_counter" 2>/dev/null
 			mount -o remount,ro /boot
 			return 1
 		fi
