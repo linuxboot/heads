@@ -1176,6 +1176,13 @@ pause_recovery() {
 combine_configs() {
 	TRACE_FUNC
 	cat /etc/config* >/tmp/config
+	# Dynamic TPM detection overrides merged config: no TPM device means no TPM.
+	# This also covers later re-combines (e.g. set_user_config) that re-source /tmp/config.
+	if [ ! -e /dev/tpm0 ]; then
+		sed -i '/^export CONFIG_TPM=/d;/^CONFIG_TPM=/d;/^export CONFIG_TPM2_TOOLS=/d;/^CONFIG_TPM2_TOOLS=/d' /tmp/config 2>/dev/null || true
+		echo 'export CONFIG_TPM="n"' >>/tmp/config
+		echo 'export CONFIG_TPM2_TOOLS="n"' >>/tmp/config
+	fi
 }
 
 replace_config() {
@@ -1646,6 +1653,10 @@ confirm_totp() {
 
 reseal_tpm_disk_decryption_key() {
 	TRACE_FUNC
+	if [ "$CONFIG_TPM" != "y" ]; then
+		DEBUG "Skipping TPM disk key reseal: TPM is disabled"
+		return 0
+	fi
 	local GPG_KEY_COUNT
 	if tpm_reset_required; then
 		WARN "Cannot reseal TPM disk decryption key while TPM state is marked invalid. Reset the TPM first (Options -> TPM/TOTP/HOTP Options -> Reset the TPM)."
@@ -2249,7 +2260,7 @@ read_hotp_counter() {
 	TRACE_FUNC
 	local hotp_counter_value HOTP_COUNTER_FILE
 	HOTP_COUNTER_FILE="/tmp/hotp_counter_value"
-  rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+	rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
 	if [ "$CONFIG_TPM" != "y" ]; then
 		local HOTP_COUNTER_BOOT
 		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
