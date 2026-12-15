@@ -2249,6 +2249,7 @@ read_hotp_counter() {
 	TRACE_FUNC
 	local hotp_counter_value HOTP_COUNTER_FILE
 	HOTP_COUNTER_FILE="/tmp/hotp_counter_value"
+  rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
 	if [ "$CONFIG_TPM" != "y" ]; then
 		local HOTP_COUNTER_BOOT
 		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
