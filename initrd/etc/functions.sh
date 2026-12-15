@@ -2198,11 +2198,23 @@ create_hotp_counter() {
 			DIE "Unable to create hotp counter file"
 		mount -o remount,ro /boot
 	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
-		local LABEL rc hotp_created_counter_id TPM2_HOTP_COUNTER_ID PCR_FILE
+		local LABEL rc hotp_created_counter_id TPM2_HOTP_COUNTER_ID PCR_FILE existing_attrs
 		TPM2_HOTP_COUNTER_ID=11fe23d
 		LABEL="hotp_counter"
 		PCR_FILE="/tmp/secret/pcrf.bin"
 		read_totp_pcr "$PCR_FILE"
+		# The previous counter allocator could assign the fixed HOTP index
+		# to a rollback counter. Query the existing index attributes with the
+		# same tpm2 nvreadpublic mechanism the rollback preflight uses, and
+		# refuse to replace an index that belongs to rollback protection.
+		if existing_attrs="$(tpm2 nvreadpublic "0x$TPM2_HOTP_COUNTER_ID" 2>/dev/null | tr '[:upper:]' '[:lower:]')" &&
+			[ -n "$existing_attrs" ] &&
+			echo "$existing_attrs" | grep -q "authwrite" &&
+			! echo "$existing_attrs" | grep -q "policywrite"; then
+			DEBUG "TPM index 0x$TPM2_HOTP_COUNTER_ID carries rollback counter attributes; refusing to replace it"
+			rm -f "$PCR_FILE" 2>/dev/null
+			DIE "TPM index 0x$TPM2_HOTP_COUNTER_ID is used by the rollback counter; refusing to replace it. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and generate a new TOTP/HOTP secret."
+		fi
 		DEBUG "Invoking tpmr.sh counter_delete with label $LABEL"
 		# make sure the counter does not exist yet. if so delete it. errors are ignored.
 		tpmr.sh counter_delete -pwdc '' -la "$LABEL" -ix "$TPM2_HOTP_COUNTER_ID"
