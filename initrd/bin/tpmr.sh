@@ -206,7 +206,9 @@ $0 ~ pcr {
 # modules, LUKS header etc). The first argument is the hash algorithm and the
 # second is the PCR number, followed by optional
 # hashes and/or files extended to given PCR after firmware. Resulting PCR value
-# is returned in binary form.
+# is returned in binary form.  Fails without emitting a digest when the event
+# log cannot be read, so callers cannot mistake the zero digest of an empty
+# replay for a collected PCR state.
 replay_pcr() {
 	TRACE_FUNC
 	if [ -z "$2" ]; then
@@ -217,7 +219,11 @@ replay_pcr() {
 		WARN "Illegal PCR number ($2)"
 		return
 	fi
-	local log=$(cbmem --tcpa-log)
+	local log
+	if ! log=$(cbmem --tcpa-log); then
+		WARN "Unable to read the CBMEM TCPA log; cannot replay PCR$2"
+		return 1
+	fi
 	local alg="$1"
 	local pcr="$2"
 	local alg_digits=0
