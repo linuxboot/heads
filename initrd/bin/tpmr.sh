@@ -78,7 +78,15 @@ tpm2_pcrread() {
 		true >"$file"
 	fi
 
-	DO_WITH_DEBUG tpm2 pcrread -Q -o >(cat >>"$file") "sha256:$index"
+	local pcr_tmp rc
+	pcr_tmp="$(mktemp /tmp/pcrread.XXXXXX)" || return 1
+	rc=0
+	DO_WITH_DEBUG tpm2 pcrread -Q -o "$pcr_tmp" "sha256:$index" || rc=$?
+	if [ "$rc" -eq 0 ]; then
+		cat "$pcr_tmp" >>"$file" || rc=$?
+	fi
+	rm -f "$pcr_tmp"
+	return "$rc"
 }
 tpm1_pcrread() {
 	TRACE_FUNC
