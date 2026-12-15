@@ -1694,6 +1694,15 @@ reseal_tpm_disk_decryption_key() {
 	fi
 
 	if [ -s /boot/kexec_key_devices.txt ] || [ -s /boot/kexec_key_lvm.txt ]; then
+		# The integrity gate skips signature validation only when /boot is
+		# missing in ignore mode; the caller-side guards verified whatever
+		# view they had, not the volume this helper mounts and signs. When
+		# the gate skipped validation, verify the mounted volume before any
+		# reseal write so the signed view is the verified one. Gate-validated
+		# paths and reset flows are unchanged.
+		if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+			return 1
+		fi
 		STATUS "Validating TPM rollback counter before resealing"
 		preflight_rollback_counter_before_reseal
 		STATUS_OK "TPM rollback counter validated"
