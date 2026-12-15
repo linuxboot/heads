@@ -2174,11 +2174,21 @@ seal_tpm1_hotp_counter() {
 	if [ -z "${1+x}" ]; then
 		DIE "No HOTP counter value passed"
 	fi
+	# Optional second argument "nonfatal": a decrement rollback must not
+	# DIE out of the caller's shell, so it asks for a reported nonzero
+	# return instead. The create and increment paths pass no argument and
+	# keep the fatal behavior.
+	local seal_nonfatal="${2:-}"
 	hotp_counter_value="$1"
 	echo "$hotp_counter_value" > "$HOTP_COUNTER_FILE" || DIE "Unable to write hotp counter value to tmp file"
 	INFO "TPM: Reading PCR values for HOTP counter sealing policy"
 	read_totp_pcr "$PCR_FILE"
 	if ! tpmr.sh seal "$HOTP_COUNTER_FILE" "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$PCR_FILE" "$TPM_SIZE" ""; then
+		if [ "$seal_nonfatal" = "nonfatal" ]; then
+			WARN "Unable to write HOTP counter $hotp_counter_value to TPM1 NVRAM; the stored counter stays one step ahead. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
+			rm -f "$PCR_FILE" "$HOTP_COUNTER_FILE" 2>/dev/null
+			return 1
+		fi
 		DIE "Unable to increment HOTP counter to TPM1 NVRAM; reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
 	fi
 	rm -f "$PCR_FILE" 2>/dev/null
@@ -2364,7 +2374,13 @@ decrement_hotp_counter() {
 		return 1
 	else
 		# TPM1.2
-		seal_tpm1_hotp_counter "$hotp_counter_value"
+		# nonfatal: a seal failure returns 1 with a report instead of
+		# DIEing out of the caller's shell, so the caller's look-ahead
+		# guidance runs.
+		seal_tpm1_hotp_counter "$hotp_counter_value" nonfatal || {
+			DEBUG "decrement_hotp_counter: TPM1 NVRAM seal failed; the stored counter stays one step ahead"
+			return 1
+		}
 	fi
 	return 0
 }
