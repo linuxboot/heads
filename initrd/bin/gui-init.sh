@@ -418,10 +418,11 @@ confirm_hotp_generation() {
 	local hotp_check_exit hotp_counter_value hotp_fail_reason
 	HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh)
 	if [ -z "$HOTP" ]; then
-		# unseal-hotp.sh exits before its increment on failure, so the
-		# stored counter is unchanged and nothing needs rolling back.
-		DEBUG "confirm_hotp_generation: unseal failed; stored counter unchanged"
-		hotp_fail_reason="The newly generated HOTP secret could not be unsealed for confirmation.\n\nThe stored counter was not changed."
+		# unseal-hotp.sh may exit before incrementing, or after a TPM2
+		# counter increment whose output could not be written or
+		# returned. The stored counter state cannot be confirmed here.
+		DEBUG "confirm_hotp_generation: unseal produced no code; counter state unknown"
+		hotp_fail_reason="The newly generated HOTP secret could not be unsealed for confirmation.\n\nThe stored counter state could not be confirmed. If verification later fails, the HOTP look-ahead window will absorb a single counter advance on the next successful verification, or regenerate the HOTP secret."
 	else
 		hotp_verification check "$HOTP" >/dev/null 2>&1
 		hotp_check_exit=$?
