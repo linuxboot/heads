@@ -2262,8 +2262,13 @@ read_hotp_counter() {
 	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
 		local TPM2_HOTP_COUNTER_ID
 		TPM2_HOTP_COUNTER_ID=11fe23d
-		tpmr.sh counter_read -ix "$TPM2_HOTP_COUNTER_ID" >"$HOTP_COUNTER_FILE" 2> >(SINK_LOG "tpmr.sh counter_read stderr") ||
+		# Fail before reading the temp file when the TPM command fails, so a
+		# failed read cannot be mistaken for a valid counter value.
+		if ! tpmr.sh counter_read -ix "$TPM2_HOTP_COUNTER_ID" >"$HOTP_COUNTER_FILE" 2> >(SINK_LOG "tpmr.sh counter_read stderr"); then
 			DEBUG "Counter read failed for index $TPM2_HOTP_COUNTER_ID"
+			rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+			fail_unseal "Unable to read HOTP counter from TPM" || return 1
+		fi
 		hotp_counter_value="$(cut -d ':' -f2 < "$HOTP_COUNTER_FILE" | tr -d ' \n')"
 		if [[ "$hotp_counter_value" =~ ^[0-9a-fA-F]+$ ]]; then
 			# else we will fail below, when checking for decimal value
@@ -2275,8 +2280,13 @@ read_hotp_counter() {
 		local TPM_SIZE TPM1_NVRAM_SPACE
 		TPM_SIZE=312
 		TPM1_NVRAM_SPACE=505a
-		tpmr.sh unseal "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$TPM_SIZE" "$HOTP_COUNTER_FILE" ||
+		# Fail before reading the temp file when the TPM command fails, so a
+		# failed unseal cannot pick up a stale counter value.
+		if ! tpmr.sh unseal "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$TPM_SIZE" "$HOTP_COUNTER_FILE"; then
 			DEBUG "Unable to unseal HOTP counter"
+			rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+			fail_unseal "Unable to read HOTP counter from TPM" || return 1
+		fi
 		IFS= read -r hotp_counter_value < "$HOTP_COUNTER_FILE"
 		rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
 	fi
