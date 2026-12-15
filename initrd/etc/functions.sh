@@ -2180,7 +2180,14 @@ seal_tpm1_hotp_counter() {
 	# keep the fatal behavior.
 	local seal_nonfatal="${2:-}"
 	hotp_counter_value="$1"
-	echo "$hotp_counter_value" > "$HOTP_COUNTER_FILE" || DIE "Unable to write hotp counter value to tmp file"
+	if ! echo "$hotp_counter_value" > "$HOTP_COUNTER_FILE"; then
+		if [ "$seal_nonfatal" = "nonfatal" ]; then
+			WARN "Unable to write HOTP counter value to tmp file; the stored counter stays one step ahead."
+			rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+			return 1
+		fi
+		DIE "Unable to write hotp counter value to tmp file"
+	fi
 	INFO "TPM: Reading PCR values for HOTP counter sealing policy"
 	read_totp_pcr "$PCR_FILE"
 	if ! tpmr.sh seal "$HOTP_COUNTER_FILE" "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$PCR_FILE" "$TPM_SIZE" ""; then
@@ -2362,8 +2369,10 @@ decrement_hotp_counter() {
 	if [ "$CONFIG_TPM" != "y" ]; then
 		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
 		mount -o remount,rw /boot
-		if ! echo "$hotp_counter_value" > "$HOTP_COUNTER_BOOT"; then
+		if ! echo "$hotp_counter_value" > "${HOTP_COUNTER_BOOT}.tmp" \
+			|| ! mv -f "${HOTP_COUNTER_BOOT}.tmp" "$HOTP_COUNTER_BOOT"; then
 			DEBUG "decrement_hotp_counter: unable to update $HOTP_COUNTER_BOOT; the stored counter stays one step ahead"
+			rm -f "${HOTP_COUNTER_BOOT}.tmp" 2>/dev/null
 			mount -o remount,ro /boot
 			return 1
 		fi
