@@ -1176,6 +1176,14 @@ pause_recovery() {
 combine_configs() {
 	TRACE_FUNC
 	cat /etc/config* >/tmp/config
+	# Dynamic TPM detection overrides merged config: no TPM device means no TPM.
+	# This also covers later re-combines (e.g. set_user_config) that re-source /tmp/config.
+	if [ ! -e /dev/tpm0 ]; then
+		DEBUG "No TPM device (/dev/tpm0) found; disabling CONFIG_TPM and CONFIG_TPM2_TOOLS"
+		sed -i '/^export CONFIG_TPM=/d;/^CONFIG_TPM=/d;/^export CONFIG_TPM2_TOOLS=/d;/^CONFIG_TPM2_TOOLS=/d' /tmp/config 2>/dev/null || true
+		echo 'export CONFIG_TPM="n"' >>/tmp/config
+		echo 'export CONFIG_TPM2_TOOLS="n"' >>/tmp/config
+	fi
 }
 
 replace_config() {
@@ -1646,6 +1654,10 @@ confirm_totp() {
 
 reseal_tpm_disk_decryption_key() {
 	TRACE_FUNC
+	if [ "$CONFIG_TPM" != "y" ]; then
+		DEBUG "Skipping TPM disk key reseal: TPM is disabled"
+		return 0
+	fi
 	local GPG_KEY_COUNT
 	if tpm_reset_required; then
 		WARN "Cannot reseal TPM disk decryption key while TPM state is marked invalid. Reset the TPM first (Options -> TPM/TOTP/HOTP Options -> Reset the TPM)."
@@ -1683,6 +1695,15 @@ reseal_tpm_disk_decryption_key() {
 	fi
 
 	if [ -s /boot/kexec_key_devices.txt ] || [ -s /boot/kexec_key_lvm.txt ]; then
+		# The integrity gate skips signature validation only when /boot is
+		# missing in ignore mode; the caller-side guards verified whatever
+		# view they had, not the volume this helper mounts and signs. When
+		# the gate skipped validation, verify the mounted volume before any
+		# reseal write so the signed view is the verified one. Gate-validated
+		# paths and reset flows are unchanged.
+		if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+			return 1
+		fi
 		STATUS "Validating TPM rollback counter before resealing"
 		preflight_rollback_counter_before_reseal
 		STATUS_OK "TPM rollback counter validated"
@@ -2249,7 +2270,7 @@ read_hotp_counter() {
 	TRACE_FUNC
 	local hotp_counter_value HOTP_COUNTER_FILE
 	HOTP_COUNTER_FILE="/tmp/hotp_counter_value"
-  rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+	rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
 	if [ "$CONFIG_TPM" != "y" ]; then
 		local HOTP_COUNTER_BOOT
 		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"

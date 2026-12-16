@@ -60,8 +60,14 @@ historical reasons).
 
 All counter queries go through `query_pin_retries()` which retries
 `hotp_verification info` until a valid numeric counter is obtained.
-If the dongle is present but no numeric counter is found (unconfigured
-slot), `query_pin_retries` dies immediately.
+On Nitrokey 3 with the Secrets app PIN counter not set (factory state
+before first PIN setup), `query_pin_retries` reports the PIN-is-not-set
+state instead of dying: it returns an empty counter with success, and
+the flow handles the empty value (retries shown as unknown, default-PIN
+auto-try skipped, manual attempt ceiling falling back to 3).
+`query_pin_retries` dies only when the dongle is present but yields
+neither a numeric counter nor the PIN-is-not-set state (unconfigured
+slot).
 
 | Call site | Max retries | Purpose |
 |---|---|---|
