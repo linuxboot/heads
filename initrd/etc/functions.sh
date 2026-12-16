@@ -1179,6 +1179,7 @@ combine_configs() {
 	# Dynamic TPM detection overrides merged config: no TPM device means no TPM.
 	# This also covers later re-combines (e.g. set_user_config) that re-source /tmp/config.
 	if [ ! -e /dev/tpm0 ]; then
+		DEBUG "No TPM device (/dev/tpm0) found; disabling CONFIG_TPM and CONFIG_TPM2_TOOLS"
 		sed -i '/^export CONFIG_TPM=/d;/^CONFIG_TPM=/d;/^export CONFIG_TPM2_TOOLS=/d;/^CONFIG_TPM2_TOOLS=/d' /tmp/config 2>/dev/null || true
 		echo 'export CONFIG_TPM="n"' >>/tmp/config
 		echo 'export CONFIG_TPM2_TOOLS="n"' >>/tmp/config
