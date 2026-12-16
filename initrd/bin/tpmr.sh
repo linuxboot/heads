@@ -215,8 +215,8 @@ $0 ~ pcr {
 # second is the PCR number, followed by optional
 # hashes and/or files extended to given PCR after firmware. Resulting PCR value
 # is returned in binary form.  Fails without emitting a digest when the event
-# log cannot be read, so callers cannot mistake the zero digest of an empty
-# replay for a collected PCR state.
+# log cannot be read or parsed, so callers cannot mistake the zero digest of an
+# empty replay for a collected PCR state.
 replay_pcr() {
 	TRACE_FUNC
 	if [ -z "$2" ]; then
@@ -240,8 +240,13 @@ replay_pcr() {
 	# SHA-256 hashes are 64 chars
 	if [ "$alg" = "sha256" ]; then alg_digits=64; fi
 	shift 2
+	local parsed_log
+	if ! parsed_log=$(echo "$log" | awk -v alg="$alg" -v pcr="$pcr" -f <(echo "$AWK_PROG")); then
+		WARN "Unable to parse the CBMEM TCPA log; cannot replay PCR$pcr"
+		return 1
+	fi
 	replayed_pcr=$(extend_pcr_state $alg $(printf "%.${alg_digits}d" 0) \
-		$(echo "$log" | awk -v alg="$alg" -v pcr="$pcr" -f <(echo "$AWK_PROG")) "$@")
+		$parsed_log "$@")
 	echo $replayed_pcr | hex2bin
 	DEBUG "Replayed cbmem --tcpa-log clean boot state of PCR=$pcr ALG=$alg : $replayed_pcr"
 	# To manually introspect current PCR values:
