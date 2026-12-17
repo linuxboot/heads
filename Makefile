@@ -397,6 +397,13 @@ endif
 
 else ifeq ($(CONFIG_LINUXBOOT), y)
 all: $(board_build)/$(LB_OUTPUT_FILE)
+	@echo ""
+	@echo "----- Build output -----"
+	@echo "Hashes:"
+	@sha256sum $(board_build:$(pwd)/%=%)/$(LB_OUTPUT_FILE) | tee -a "$(HASHES)"
+	@echo ""
+	@echo "Sizes:"
+	@stat -c "%8s:%n" $(board_build:$(pwd)/%=%)/$(LB_OUTPUT_FILE) | tee -a "$(SIZES)"
 else
 $(error "$(BOARD): neither CONFIG_COREBOOT nor CONFIG_LINUXBOOT is set?")
 endif
@@ -1338,5 +1345,3 @@ real.gitclean_keep_packages_and_build:
 	@echo "Preserves downloaded sources and build artifacts for reuse."
 	git clean -fxd -e "packages" -e "build"
 	$(call overwrite_canary_if_coreboot_git)
-musl-target:
-	make TARGET="powerpc64le-linux-musl" install
