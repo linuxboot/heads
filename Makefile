@@ -371,13 +371,22 @@ $(SPLIT_8MB4MB_TOP): | $(SPLIT_8MB4MB_BOTTOM)
 $(board_build)/$(CB_UPDATE_PKG_FILE): | $(SPLIT_8MB4MB_BOTTOM) $(SPLIT_8MB4MB_TOP)
 endif
 
-# Only add the hash and size if split_8mb4mb.mk is not included
-ifeq ($(wildcard split_8mb4mb.mk),)
+# Only add the hash and size if split_8mb4mb is not included
+ifneq ($(filter split_8mb4mb,$(BOARD_TARGETS)),)
 all: $(board_build)/$(CB_OUTPUT_FILE) $(board_build)/$(CB_UPDATE_PKG_FILE)
-	@sha256sum $(board_build:$(pwd)/%=%)/$(CB_OUTPUT_FILE) | tee -a "$(HASHES)"
-	@stat -c "%8s:%n" $(board_build:$(pwd)/%=%)/$(CB_OUTPUT_FILE) | tee -a "$(SIZES)"
 else
 all: $(board_build)/$(CB_OUTPUT_FILE) $(board_build)/$(CB_UPDATE_PKG_FILE)
+	@echo ""
+	@echo "----- Build output -----"
+	@echo "Hashes:"
+	@sha256sum $(board_build:$(pwd)/%=%)/$(CB_OUTPUT_FILE) | tee -a "$(HASHES)"
+	@sha256sum $(board_build:$(pwd)/%=%)/$(CB_UPDATE_PKG_FILE)
+	@echo ""
+	@echo "Sizes:"
+	@stat -c "%8s:%n" $(board_build:$(pwd)/%=%)/$(CB_OUTPUT_FILE) | tee -a "$(SIZES)"
+	@stat -c "%8s:%n" $(board_build:$(pwd)/%=%)/$(CB_UPDATE_PKG_FILE)
+	@echo ""
+	@echo "Zip: $(board_build:$(pwd)/%=%)/$(CB_UPDATE_PKG_FILE)"
 endif
 endif
 endif
@@ -388,11 +397,18 @@ endif
 
 else ifeq ($(CONFIG_LINUXBOOT), y)
 all: $(board_build)/$(LB_OUTPUT_FILE)
+	@echo ""
+	@echo "----- Build output -----"
+	@echo "Hashes:"
+	@sha256sum $(board_build:$(pwd)/%=%)/$(LB_OUTPUT_FILE) | tee -a "$(HASHES)"
+	@echo ""
+	@echo "Sizes:"
+	@stat -c "%8s:%n" $(board_build:$(pwd)/%=%)/$(LB_OUTPUT_FILE) | tee -a "$(SIZES)"
 else
 $(error "$(BOARD): neither CONFIG_COREBOOT nor CONFIG_LINUXBOOT is set?")
 endif
 
-all payload:
+payload:
 	@sha256sum $(<:$(pwd)/%=%) | tee -a "$(HASHES)"
 	@stat -c "%8s:%n" $(<:$(pwd)/%=%) | tee -a "$(SIZES)"
 
