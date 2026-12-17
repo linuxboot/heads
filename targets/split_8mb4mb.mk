@@ -11,11 +11,11 @@ all: bottom top $(board_build)/$(CB_UPDATE_PKG_FILE)
 	@echo ""
 	@echo "----- Build output -----"
 	@echo "Hashes:"
-	@sha256sum $(board_build:$(pwd)/%=%)/$(CB_OUTPUT_FILE)
+	@sha256sum $(board_build:$(pwd)/%=%)/$(CB_OUTPUT_FILE) | tee -a "$(HASHES)"
 	@sha256sum $(board_build:$(pwd)/%=%)/$(CB_UPDATE_PKG_FILE)
 	@echo ""
 	@echo "Sizes:"
-	@stat -c "%8s:%n" $(board_build:$(pwd)/%=%)/$(CB_OUTPUT_FILE)
+	@stat -c "%8s:%n" $(board_build:$(pwd)/%=%)/$(CB_OUTPUT_FILE) | tee -a "$(SIZES)"
 	@stat -c "%8s:%n" $(board_build:$(pwd)/%=%)/$(CB_UPDATE_PKG_FILE)
 	@echo ""
 	@echo "Zip: $(board_build:$(pwd)/%=%)/$(CB_UPDATE_PKG_FILE)"
