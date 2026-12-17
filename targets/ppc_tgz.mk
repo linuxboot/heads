@@ -5,6 +5,8 @@ OUTPUT_FILES	:= $(CB_OUTPUT_FILE) $(CB_BOOTBLOCK_FILE) $(BUNDLED_LINUX)
 all: $(board_build)/$(BUNDLED_LINUX)
 $(board_build)/$(BUNDLED_LINUX): $(board_build)/zImage.bundled
 	$(call do-copy,$<,$@)
+	@sha256sum "$(@:$(pwd)/%=%)" | tee -a "$(HASHES)"
+	@stat -c "%8s:%n" "$(@:$(pwd)/%=%)" | tee -a "$(SIZES)"
 
 all: $(board_build)/$(OUTPUT_PREFIX).tgz
 $(board_build)/$(OUTPUT_PREFIX).tgz: \
