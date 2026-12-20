@@ -13,5 +13,9 @@ $(board_build)/$(OUTPUT_PREFIX).tgz: \
 	mkdir $(board_build)/pkg
 	cp $^ $(board_build)/pkg
 	cd $(board_build)/pkg && sha256sum * > sha256sum.txt
-	cd $(board_build)/pkg && tar zcf $@ *
+	# Deterministic tgz: member mtimes pinned to epoch 0, gzip stream
+	# header stripped of its compression timestamp (gzip -n); the
+	# package is byte-identical for a given commit regardless of the
+	# build host's clock.
+	cd $(board_build)/pkg && tar --sort=name --mtime=@0 -cf - * | gzip -n > $@.tmp && mv -f $@.tmp $@
 	rm -r $(board_build)/pkg
