@@ -1,0 +1,20 @@
+diff --git a/payloads/external/skiboot/patches/0003-normalize-embedded-build-paths.patch b/payloads/external/skiboot/patches/0003-normalize-embedded-build-paths.patch
+new file mode 100644
+index 0000000..89d958a
+--- /dev/null
++++ b/payloads/external/skiboot/patches/0003-normalize-embedded-build-paths.patch
+@@ -0,0 +1,14 @@
++--- Makefile.main.orig
+++++ Makefile.main
++@@ -77,6 +77,11 @@
++ CFLAGS := -Wno-error=address-of-packed-member -Wno-error=format-overflow -fno-strict-aliasing -pie -fpie -fno-pic -mbig-endian -m64 -fno-asynchronous-unwind-tables
++ CFLAGS += -mcpu=power7
++ CFLAGS += -Wl,--oformat,elf64-powerpc -ggdb
+++# Do not embed the build tree's absolute path in the binary: this implies
+++# -fmacro-prefix-map (covers __FILE__ strings, e.g. assert locations) and
+++# -fdebug-prefix-map (covers the -ggdb debug info), so builds from different
+++# checkout roots produce identical binaries.
+++CFLAGS += -ffile-prefix-map=$(SRC)=.
++ CFLAGS += $(call try-cflag,$(CC),-ffixed-r13)
++ CFLAGS += $(call try-cflag,$(CC),-std=gnu11)
++ ifeq ($(ELF_ABI_v2),1)
