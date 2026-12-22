@@ -27,11 +27,21 @@ endif
 #borrowed from https://github.com/orangecms/webboot/blob/boot-via-qemu/run-webboot.sh
 TPMDIR=$(build)/$(BOARD)/vtpm
 CANOKEY_DIR=$(build)/$(BOARD)
+# No-TPM boards (export CONFIG_TPM=n in the board config) skip the vTPM
+# manufacture and attachment entirely. Existing QEMU boards leave
+# CONFIG_TPM unset, so they keep the vTPM exactly as before.
+ifneq "$(CONFIG_TPM)" "n"
+QEMU_TPM_DEPS := $(TPMDIR)/.manufacture
+QEMU_TPM_DEV := -chardev socket,id=chrtpm,path="$(TPMDIR)/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0
 $(TPMDIR)/.manufacture:
 	mkdir -p "$(TPMDIR)"
 	$(SWTPM_PRESETUP)
 	swtpm_setup --tpm-state "$(TPMDIR)" --create-platform-cert --lock-nvram $(SWTPM_TPMVER)
 	touch "$(TPMDIR)/.manufacture"
+else
+QEMU_TPM_DEPS :=
+QEMU_TPM_DEV :=
+endif
 ROOT_DISK_IMG:=$(build)/$(BOARD)/root.qcow2
 # Default to 20G disk
 QEMU_DISK_SIZE?=20G
@@ -91,7 +101,8 @@ QEMU_USB_TOKEN_DEV := -usb -device canokey,file=$(CANOKEY_DIR)/.canokey-file
 endif
 
 
-run: $(TPMDIR)/.manufacture $(ROOT_DISK_IMG) $(MEMORY_SIZE_FILE) $(USB_FD_IMG)
+run: $(QEMU_TPM_DEPS) $(ROOT_DISK_IMG) $(MEMORY_SIZE_FILE) $(USB_FD_IMG)
+ifneq "$(CONFIG_TPM)" "n"
 	swtpm socket \
 		$(SWTPM_TPMVER) \
 		--tpmstate dir="$(TPMDIR)" \
@@ -100,6 +111,7 @@ run: $(TPMDIR)/.manufacture $(ROOT_DISK_IMG) $(MEMORY_SIZE_FILE) $(USB_FD_IMG)
 		--ctrl type=unixio,path="$(TPMDIR)/sock" &
 	sleep 0.5
 
+endif
 	-qemu-system-x86_64 -drive file="$(ROOT_DISK_IMG)",if=virtio \
 		--machine q35,accel=kvm:tcg \
 		-rtc base=utc \
@@ -111,9 +123,7 @@ run: $(TPMDIR)/.manufacture $(ROOT_DISK_IMG) $(MEMORY_SIZE_FILE) $(USB_FD_IMG)
 		-object rng-random,filename=/dev/urandom,id=rng0 \
 		-device virtio-rng-pci,rng=rng0 \
 		-netdev user,id=u1 -device e1000,netdev=u1 \
-		-chardev socket,id=chrtpm,path="$(TPMDIR)/sock" \
-		-tpmdev emulator,id=tpm0,chardev=chrtpm \
-		-device tpm-tis,tpmdev=tpm0 \
+		$(QEMU_TPM_DEV) \
 		-device qemu-xhci,id=usb \
 		-device usb-tablet \
 		-drive file="$(QEMU_USB_FD_IMG)",if=none,id=usb-fd-drive,format=raw \

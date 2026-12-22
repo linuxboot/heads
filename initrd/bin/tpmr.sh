@@ -20,6 +20,7 @@ PRIMARY_HANDLE="0x81000000"
 ENC_SESSION_FILE="$SECRET_DIR/enc.ctx"
 DEC_SESSION_FILE="$SECRET_DIR/dec.ctx"
 PRIMARY_HANDLE_FILE="$SECRET_DIR/primary.handle"
+TPM2_HOTP_COUNTER_ID=11fe23d
 
 # PCR size in bytes.  Set when we determine what TPM version is in use.
 # TPM1 PCRs are always 20 bytes.  TPM2 is allowed to provide multiple PCR banks
@@ -306,31 +307,42 @@ tpm2_counter_read() {
 # re-prompt and retry on authorization failures.
 tpm2_counter_inc() {
 	TRACE_FUNC
-	local index pass=""
+	local index="" pass="" pcrl="" pcrf="" inc_args
 	while true; do
 		case "$1" in
-		-ix)
-			index="$2"
-			shift 2
-			;;
-		-pwdc)
-			pass="$2"
-			shift 2
-			;;
-		*)
-			break
-			;;
+		-ix) index="$2"; shift 2 ;;
+		-pwdc) pass="$2"; shift 2 ;;
+		-pcrl) pcrl="$2"; shift 2 ;;
+		-pcrf) pcrf="$2"; shift 2 ;;
+		*) break ;;
 		esac
 	done
-	# Try bare nvincrement first (index auth, no owner passphrase needed).
+
+	inc_args=(nvincrement "0x$index")
+	# Prepare PCR policy session if needed (hotp counter)
+	if [ -n "$pcrl" ] && [ -n "$pcrf" ]; then
+		local policy_session="$SECRET_DIR/counter_inc_policy.session"
+		rm -f "$policy_session" 2>/dev/null
+		tpm2 startauthsession --policy-session -Q -g sha256 -S "$policy_session"
+		at_exit cleanup_session "$policy_session"
+		# Check the PCR policy
+		tpm2 policypcr -Q -l "sha256:$pcrl" -f "$pcrf" -S "$policy_session"
+		inc_args+=(-P "session:$policy_session")
+	elif [ -n "$pcrl" ] || [ -n "$pcrf" ]; then
+		# enforce passing both or none
+		DIE "Inconsistent parameters passed to tpm2_counter_inc for index=0x$index. Please report this bug."
+	fi
+
+	# Else try bare nvincrement first (index auth, no owner passphrase needed).
 	# This is a pre-check before the owner-auth retry loop and is not
 	# counted against the 3-attempt budget below.
-	if tpm2 nvincrement "0x$index" 2>/dev/null >/dev/console; then
+	if tpm2 "${inc_args[@]}" 2> >(SINK_LOG "tpm2 nvincrement (index-auth) stderr") > >(SINK_LOG "tpm2 nvincrement (index-auth) stdout"); then
 		local hex_val
 		hex_val="$(tpm2 nvread 0x$index | xxd -pc8)" || return 1
 		echo "$index: $hex_val"
 		return 0
 	fi
+	DEBUG "index-auth nvincrement for 0x$index failed."
 
 	# Retry with owner auth (up to 3 attempts total).
 	# If -pwdc was provided, it's cached as tpm_owner_passphrase;
@@ -338,13 +350,17 @@ tpm2_counter_inc() {
 	local attempt=0
 	while [ $attempt -lt 3 ]; do
 		attempt=$((attempt + 1))
-		if [ -n "$pass" ]; then
-			tpm_owner_passphrase="$pass"
-		else
-			prompt_tpm_owner_password
+		if [ -z "$pcrl" ] && [ -z "$pcrf" ]; then
+			# for policy counters we don't need owner auth. so retry as above
+			inc_args=(nvincrement -C o -P "$(tpm2_password_hex "$tpm_owner_passphrase")" "0x$index")
+			if [ -n "$pass" ]; then
+				tpm_owner_passphrase="$pass"
+			else
+				prompt_tpm_owner_password
+			fi
 		fi
 		local tmp_err_file=$(mktemp)
-		if tpm2 nvincrement -C o -P "$(tpm2_password_hex "$tpm_owner_passphrase")" "0x$index" 2>"$tmp_err_file" >/dev/console; then
+		if tpm2 "${inc_args[@]}" 2>"$tmp_err_file" > >(SINK_LOG "tpm2 nvincrement stdout"); then
 			rm -f "$tmp_err_file"
 			local hex_val
 			hex_val="$(tpm2 nvread 0x$index | xxd -pc8)" || return 1
@@ -437,6 +453,12 @@ tpm1_counter_create() {
 	_tpm_auth_retry "counter_create" "stdout" "tpm1" "-pwdo" tpm counter_create "$@"
 }
 
+tpm1_counter_delete() {
+	TRACE_FUNC
+	# should only be called from TPM2. Reset TPM1 instead.
+	DIE "TPM1 counter_delete is not implemented"
+}
+
 # tpm1_counter_read - Read a TPM1 counter value (no auth needed).
 tpm1_counter_read() {
 	TRACE_FUNC
@@ -478,20 +500,74 @@ tpm1_counter_increment() {
 
 tpm2_counter_create() {
 	TRACE_FUNC
-	local pass="" label=""
+	local pass="" label="" index="" pcrl="" pcrf=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		-pwdc) pass="$2"; shift 2 ;;
 		-la) label="$2"; shift 2 ;;
+		-ix) index="$2"; shift 2 ;;
+		-pcrl) pcrl="$2"; shift 2 ;;
+		-pcrf) pcrf="$2"; shift 2 ;;
 		*) break ;;
 		esac
 	done
+	if [ -z "$index" ]; then
+		while true; do
+			index="1$(dd if=/dev/urandom bs=1 count=3 2>/dev/null | xxd -pc3)"
+			[ "$index" != "$TPM2_HOTP_COUNTER_ID" ] && break
+		done
+	fi
 
-	local rand_index="1$(dd if=/dev/urandom bs=1 count=3 2>/dev/null | xxd -pc3)"
-	_tpm_auth_retry "counter_create" "stderr" "tpm2" "-P" \
-	tpm2 nvdefine -C o -s 8 -a "ownerread|authread|authwrite|nt=1" "0x$rand_index"
+	# create counter with pcr policy (HOTP)
+	# or without it (rollback, because firmware changes must not make the rollback counter inaccessible)
+	if [ -n "$pcrl" ] && [ -n "$pcrf" ]; then
+		local counter_auth_policy
+		counter_auth_policy="$SECRET_DIR/counter_auth.policy"
+		rm -f "$counter_auth_policy" 2>/dev/null
+		tpm2 createpolicy --policy-pcr -l "sha256:$pcrl" -f "$pcrf" -L "$counter_auth_policy" \
+			> >(SINK_LOG "tpm2_counter_create createpolicy -ix=$index label=$label") 2>&1
+		_tpm_auth_retry "counter_create" "stderr" "tpm2" "-P" \
+			tpm2 nvdefine -C o -s 8 -a "ownerread|authread|policywrite|nt=counter" -L "$counter_auth_policy" "0x$index"
+	elif [ -z "$pcrl" ] && [ -z "$pcrf" ]; then
+		_tpm_auth_retry "counter_create" "stderr" "tpm2" "-P" \
+			tpm2 nvdefine -C o -s 8 -a "ownerread|authread|authwrite|nt=counter" "0x$index"
+	else
+		# pcrl and pcrf must either both be passed or none
+		DIE "Inconsistent parameters passed to tpm2_counter_create for index=0x$index. Please report this bug."
+	fi
+
 	# On success, output the index for the caller.
-	echo "$rand_index: (valid after an increment)"
+	echo "$index: (valid after an increment)"
+}
+
+tpm2_counter_delete() {
+	TRACE_FUNC
+	local pass="" label="" index=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-pwdc) pass="$2"; shift 2 ;;
+		-la) label="$2"; shift 2 ;;
+		-ix) index="$2"; shift 2 ;;
+		*) break ;;
+		esac
+	done
+	if [ -z "$index" ]; then
+		return 1
+	fi
+	# A missing counter on first-run creation is normal, not a failed auth
+	# attempt: probe first so the benign case never consumes an auth retry
+	# (which would shred the cached owner passphrase and prompt twice).
+	if ! tpm2 nvreadpublic "0x$index" >/dev/null 2>&1; then
+		DEBUG "no existing counter at 0x$index, nothing to delete"
+		return 0
+	fi
+	# try to delete the counter. we silence all the warnings, because this is just best effort.
+	if ! _tpm_auth_retry "counter_delete" "stderr" "tpm2" "-P" \
+		tpm2 nvundefine -C o "0x$index" \
+		2> >(SINK_LOG "tpmr.sh counter_delete label=$label stderr") \
+		> >(SINK_LOG "tpmr.sh counter_delete -ix label=$label stdout"); then
+		return 1
+	fi
 }
 
 tpm2_startsession() {
@@ -1176,6 +1252,9 @@ if [ "$CONFIG_TPM2_TOOLS" != "y" ]; then
 		shift
 		tpm1_counter_create "$@"
 		;;
+counter_delete)
+	tpm1_counter_delete "$@"
+	;;
 	destroy)
 		shift
 		tpm1_destroy "$@"
@@ -1265,6 +1344,9 @@ counter_increment)
 	;;
 counter_create)
 	tpm2_counter_create "$@"
+	;;
+counter_delete)
+	tpm2_counter_delete "$@"
 	;;
 destroy)
 	tpm2_destroy "$@"

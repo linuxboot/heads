@@ -193,8 +193,15 @@ This is "reverse" because normally the dongle generates the code - here the
 computer generates it and the dongle verifies. The dongle provides a tamper
 signal independent of the display (visible before screen is initialized).
 
-The HOTP counter is stored in `/boot/kexec_hotp_counter` (a plain file, not
-in TPM NVRAM).
+The HOTP counter is stored in the following places:
+* No TPM: in `/boot/kexec_hotp_counter` (a plain file; there is no TPM; this used to be the case on boards with TPMs, too).
+* TPM 2.0: as a monotonic counter in the TPM (same mechanism as the rollback counter) at index 11fe23d and label "hotp_counter"
+* TPM 1.2: sealed as a file to TPM NVRAM at index 505a (TPM1 does not support incrementing two different monotonic counters during one boot.)
+
+The counter is not a secret and manipulating it would only lead to DoS attacks,
+but not to bypass the detection mechanism. The security of the HOTP verification
+relies on the monotonic tamper-proofness of the counter in the Nitrokey, not the
+TPM or /boot partition.
 
 ### HOTP on boards without a TPM (ROM-hash mode)
 

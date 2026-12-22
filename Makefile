@@ -88,22 +88,45 @@ $(info !!!!!! Build starts !!!!!!)
 $(if $(BOARD),$(info COMMIT $(GIT_HASH) $(HEADS_GIT_VERSION)),)
 
 
-# Timestamps should be in ISO format
-DATE=`date --rfc-3339=seconds`
-
 BOARD		?= qemu-coreboot-fbwhiptail-tpm1
 
-# If the board name begins with UNMAINTAINED_, use the
-# unmaintained_boards path.
-ifeq "y" "$(shell echo '$(BOARD)' | grep -E '^UNMAINTAINED_' >/dev/null 2>&1 && echo y)"
-CONFIG		:= $(pwd)/unmaintained_boards/$(BOARD)/$(BOARD).config
-else
+# Use unmaintained_boards if the board config lives there, else boards.
+ifneq "y" "$(shell [ -r '$(pwd)/unmaintained_boards/$(BOARD)/$(BOARD).config' ] && echo y)"
 CONFIG		:= $(pwd)/boards/$(BOARD)/$(BOARD).config
+else
+CONFIG		:= $(pwd)/unmaintained_boards/$(BOARD)/$(BOARD).config
 endif
 
 ifneq "y" "$(shell [ -r '$(CONFIG)' ] && echo y)"
 $(error $(CONFIG): board configuration does not exist)
 endif
+
+# Build metadata timestamps are derived from the latest commit that changed the
+# board config ($(CONFIG)), not the wall clock, so hashes.txt/sizes.txt headers,
+# measurement log lines, and the update ZIP are deterministic for a given board
+# config.  Fall back to SOURCE_DATE_EPOCH, then epoch 0, when the tree has no
+# such commit (e.g. source tarball).  In a shallow clone, the config's last
+# commit may be the shallow boundary, so SOURCE_DATE_EPOCH takes precedence over
+# the git-derived timestamp when set; if unset, the boundary timestamp is used.
+# Deriving from the board config's last commit means commits touching other
+# boards don't churn this board's timestamps.
+IS_SHALLOW := $(shell git rev-parse --is-shallow-repository 2>/dev/null)
+COMMIT_EPOCH := $(shell git log -1 --format=%ct -- $(CONFIG) 2>/dev/null)
+ifeq ($(IS_SHALLOW),true)
+ifneq ($(strip $(SOURCE_DATE_EPOCH)),)
+COMMIT_EPOCH := $(SOURCE_DATE_EPOCH)
+endif
+else
+ifeq ($(strip $(COMMIT_EPOCH)),)
+COMMIT_EPOCH := $(SOURCE_DATE_EPOCH)
+endif
+endif
+
+ifeq ($(strip $(COMMIT_EPOCH)),)
+COMMIT_EPOCH := 0
+endif
+# The echo fallback keeps DATE well-formed when date(1) lacks -d.
+DATE        := $(shell date -u -d @$(COMMIT_EPOCH) --rfc-3339=seconds 2>/dev/null || echo "1970-01-01 00:00:00+00:00")
 
 # By default, we are building for x86, up to a board to change this variable
 CONFIG_TARGET_ARCH := x86
@@ -305,6 +328,7 @@ else
 #                      or kernel changed before deciding to flash
 $(board_build)/$(CB_UPDATE_PKG_FILE): $(board_build)/$(CB_OUTPUT_FILE)
 	rm -rf "$(board_build)/update_pkg"
+	rm -f "$@.tmp"
 	mkdir -p "$(board_build)/update_pkg"
 	cp "$<" "$(board_build)/update_pkg/"
 	cp "$(HASHES)" "$(board_build)/update_pkg/"
@@ -313,7 +337,39 @@ $(board_build)/$(CB_UPDATE_PKG_FILE): $(board_build)/$(CB_OUTPUT_FILE)
 	# after the zip was already assembled.
 	sha256sum "$(board_build:$(pwd)/%=%)/$(CB_OUTPUT_FILE)" >> "$(board_build)/update_pkg/$(notdir $(HASHES))"
 	cd "$(board_build)/update_pkg" && sha256sum "$(CB_OUTPUT_FILE)" >sha256sum.txt
-	cd "$(board_build)/update_pkg" && zip -9 "$@" "$(CB_OUTPUT_FILE)" sha256sum.txt "$(notdir $(HASHES))"
+	# Per-knob determinism: ZIPOPT= (ignore caller defaults), -X (no
+	# uid/gid+extended-timestamp fields), mtime pinned to the commit-derived
+	# timestamp, mode 644, TZ=UTC (zip stores local DOS time), write .tmp
+	# then rename; the package is then byte-identical for a given commit
+	# regardless of the build host's clock, umask, or timezone.
+	cd "$(board_build)/update_pkg" && \
+		touch -hcd "@$(COMMIT_EPOCH)" -- "$(CB_OUTPUT_FILE)" sha256sum.txt "$(notdir $(HASHES))" && \
+		chmod 644 "$(CB_OUTPUT_FILE)" sha256sum.txt "$(notdir $(HASHES))" && \
+		ZIPOPT= TZ=UTC zip -9 -X "$@.tmp" "$(CB_OUTPUT_FILE)" sha256sum.txt "$(notdir $(HASHES))" && \
+		mv -f "$@.tmp" "$@"
+
+# When payload is an explicit goal its measurement recipe (the shared
+# "all payload:" rule below) also appends to the shared manifests. Order it
+# before the ZIP snapshot so the packaged manifest is the same for a given
+# goal set regardless of job scheduling.
+ifneq ($(filter payload,$(MAKECMDGOALS)),)
+$(board_build)/$(CB_UPDATE_PKG_FILE): | payload
+endif
+
+# When split ROMs are built their measurement recipes append to the shared
+# manifests. Serialize them in a consistent order before the ZIP snapshot so
+# packaged hashes.txt is deterministic regardless of job scheduling: the
+# bottom-before-top chain fixes manifest row order only. These target names
+# must match targets/split_8mb4mb.mk or the ordering silently stops applying.
+ifneq ($(filter split_8mb4mb,$(BOARD_TARGETS)),)
+SPLIT_8MB4MB_BOTTOM := $(board_build)/heads-$(BOARD)-$(HEADS_GIT_VERSION)-bottom.rom
+SPLIT_8MB4MB_TOP := $(board_build)/heads-$(BOARD)-$(HEADS_GIT_VERSION)-top.rom
+ifneq ($(filter payload,$(MAKECMDGOALS)),)
+$(SPLIT_8MB4MB_BOTTOM): | payload
+endif
+$(SPLIT_8MB4MB_TOP): | $(SPLIT_8MB4MB_BOTTOM)
+$(board_build)/$(CB_UPDATE_PKG_FILE): | $(SPLIT_8MB4MB_BOTTOM) $(SPLIT_8MB4MB_TOP)
+endif
 
 # Only add the hash and size if split_8mb4mb.mk is not included
 ifeq ($(wildcard split_8mb4mb.mk),)
@@ -426,6 +482,8 @@ endef
 #
 # Build a cpio from a directory
 #
+# member enumeration: sorts the manifest find lists only; archive entry order
+# is normalized by bin/cpio-clean.pl
 define do-cpio =
 	$(call do,CPIO     ,$1,\
 		( cd "$2"; \
@@ -450,6 +508,7 @@ define do-cpio =
 		( cd "$2"; \
 		echo "-----" ; \
 		find . -type f -print0 \
+		| LC_ALL=C sort -z \
 		| xargs -0 sha256sum ; \
 		echo "-----" ; \
 		) >> "$(HASHES)" \
@@ -458,6 +517,7 @@ define do-cpio =
 		( cd "$2"; \
 		echo "-----" ; \
 		find . -type f -print0 \
+		| LC_ALL=C sort -z \
 		| xargs -0 stat -c "%8s:%n" ; \
 		echo "-----" ; \
 		) >> "$(SIZES)" \
@@ -950,14 +1010,15 @@ $(initrd_tools_dir)/etc/config: $(CONFIG)
 #  board-specific support scripts.
 # FORCE ensures the recipe always runs so do-cpio can show "UNCHANGED" when
 # content is unchanged (efficient rebuild while maintaining consistent output)
-BOARD_INITRD_FILES := $(shell find $(pwd)/boards/$(BOARD)/initrd -type f 2>/dev/null)
+BOARD_INITRD_DIR := $(dir $(CONFIG))initrd
+BOARD_INITRD_FILES := $(shell find $(BOARD_INITRD_DIR) -type f 2>/dev/null)
 ifeq ($(BOARD_INITRD_FILES),)
 $(build)/$(initrd_dir)/board.cpio:
 	# Only create a board.cpio if the board has a initrd directory
 	cpio -H newc -o </dev/null >"$@"
 else
 $(build)/$(initrd_dir)/board.cpio: $(BOARD_INITRD_FILES) FORCE
-	$(call do-cpio,$@,$(pwd)/boards/$(BOARD)/initrd)
+	$(call do-cpio,$@,$(BOARD_INITRD_DIR))
 endif
 
 # --- HEADS.CPIO ---
@@ -970,6 +1031,23 @@ endif
 HEADS_INITRD_FILES := $(shell find $(pwd)/initrd -type f 2>/dev/null)
 $(build)/$(initrd_dir)/heads.cpio: $(HEADS_INITRD_FILES) FORCE
 	$(call do-cpio,$@,$(pwd)/initrd)
+
+# do-cpio appends each component's section to the shared HASHES/SIZES
+# manifests. Serialize the cpio writers in a fixed order so parallel make
+# cannot reorder those sections and change the manifest for a given commit.
+# The kernel install recipe also appends to the shared manifests; order it
+# before the first cpio writer so its rows precede the cpio sections.
+# data.cpio exists as a target only when data_files is non-empty; heads.cpio
+# chains through whichever predecessor is defined.
+$(build)/$(initrd_dir)/modules.cpio: | $(build)/$(BOARD)/$(LINUX_IMAGE_FILE) $(initrd_bins) $(initrd_libs) $(initrd_tools_dir)/etc/config
+$(build)/$(initrd_dir)/tools.cpio: | $(build)/$(initrd_dir)/modules.cpio
+$(build)/$(initrd_dir)/board.cpio: | $(build)/$(initrd_dir)/tools.cpio
+ifneq ($(strip $(data_files)),)
+$(build)/$(initrd_dir)/data.cpio: | $(build)/$(initrd_dir)/board.cpio
+$(build)/$(initrd_dir)/heads.cpio: | $(build)/$(initrd_dir)/data.cpio
+else
+$(build)/$(initrd_dir)/heads.cpio: | $(build)/$(initrd_dir)/board.cpio
+endif
 
 # --- FINAL INITRD PACKAGING ---
 
@@ -1082,89 +1160,109 @@ $(board_build)/$(CB_OUTPUT_BASENAME)-gpg-injected.rom: $(board_build)/$(CB_OUTPU
 
 board.move_untested_to_tested:
 	@echo "Moving $(BOARD) from UNTESTED to tested status"
-	@NEW_BOARD=$$(echo $(BOARD) | sed -E 's/(^EOL_|^)UNTESTED_/\1/'); \
-	INCLUDE_BOARD=$$(grep "include \$$(pwd)/boards/" boards/$(BOARD)/$(BOARD).config | sed 's/.*boards\/\(.*\)\/.*/\1/'); \
-	NEW_INCLUDE_BOARD=$$(echo $$INCLUDE_BOARD | sed 's/^UNTESTED_//'); \
-	echo "Updating config file: boards/$(BOARD)/$(BOARD).config"; \
-	sed -i 's/$(BOARD)/'$${NEW_BOARD}'/g' boards/$(BOARD)/$(BOARD).config; \
-	sed -i 's/'$$INCLUDE_BOARD'/'$$NEW_INCLUDE_BOARD'/g' boards/$(BOARD)/$(BOARD).config; \
-	echo "Renaming config file to $${NEW_BOARD}.config"; \
-	git mv boards/$(BOARD)/$(BOARD).config boards/$(BOARD)/$${NEW_BOARD}.config; \
-	echo "Renaming board directory to $${NEW_BOARD}"; \
-	git mv boards/$(BOARD) boards/$${NEW_BOARD}; \
-	echo "Updating .circleci/config.yml"; \
-	sed -i "s/$(BOARD)/$${NEW_BOARD}/g" .circleci/config.yml; \
-	echo "Operation completed for $(BOARD) -> $${NEW_BOARD}"
+	@set -e; exec 9>.circleci/board-move.lock; flock 9; \
+	if [ -d "boards/$(BOARD)" ]; then SRC_DIR=boards; elif [ -d "unmaintained_boards/$(BOARD)" ]; then SRC_DIR=unmaintained_boards; else echo "Error: board $(BOARD) not found in boards/ or unmaintained_boards/"; exit 1; fi; \
+	NEW_BOARD=$$(echo "$(BOARD)" | sed -E 's/(^EOL_|^)UNTESTED_/\1/'); \
+	DST_DIR=boards; \
+	if [ -e "$$DST_DIR/$$NEW_BOARD" ] && [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then echo "Error: destination $$DST_DIR/$$NEW_BOARD already exists"; exit 1; fi; \
+	ci_tmp=$$(mktemp .circleci/config.yml.XXXXXX); cp .circleci/config.yml "$$ci_tmp" && sed -i -E -e "s/^(#?[[:space:]]*(name|target):[[:space:]]*[\x22\x27]?)$(BOARD)([\x22\x27]?[[:space:]]*(\\[[^]]*\\])?[\x22\x27]?[[:space:]]*)$$/\\1$$NEW_BOARD\\3/" -e "s/^(#?[[:space:]]*-[[:space:]]*[\x22\x27]?)$(BOARD)([\x22\x27]?[[:space:]]*(\\[[^]]*\\])?[\x22\x27]?[[:space:]]*)$$/\\1$$NEW_BOARD\\2/" "$$ci_tmp" || { rm -f "$$ci_tmp"; echo "Error: failed to stage .circleci/config.yml update for $(BOARD) -> $$NEW_BOARD; no files moved" >&2; exit 1; }; \
+	mkdir -p "$$DST_DIR"; \
+	if [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then git mv "$$SRC_DIR/$(BOARD)" "$$DST_DIR/$$NEW_BOARD" || { rm -f "$$ci_tmp"; exit 1; }; fi; \
+	if [ -f "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" ]; then \
+		sed -i -E '/^(export[[:space:]]+)?CONFIG_(COREBOOT|LINUX)_CONFIG=/!s/$(BOARD)/'"$$NEW_BOARD"'/g' "$$DST_DIR/$$NEW_BOARD/$(BOARD).config"; \
+		if [ "$(BOARD).config" != "$$NEW_BOARD.config" ]; then git mv "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" "$$DST_DIR/$$NEW_BOARD/$$NEW_BOARD.config" || { rm -f "$$ci_tmp"; echo "Error: board config rename failed for $(BOARD) -> $$NEW_BOARD; staged CI discarded, board files partially moved" >&2; exit 1; }; fi; \
+	fi; \
+	mv "$$ci_tmp" .circleci/config.yml || { rm -f "$$ci_tmp"; echo "Error: failed to install .circleci/config.yml for $(BOARD) -> $$NEW_BOARD; board files were already moved - restore CI manually or rerun after fixing" >&2; exit 1; }; \
+	echo "Operation completed for $(BOARD) -> $$NEW_BOARD"
 
 board.move_unmaintained_to_tested:
-	@echo "NEW_BOARD variable will remove UNMAINTAINED_ prefix from $(BOARD)"
-	@NEW_BOARD=$$(echo $(BOARD) | sed -E 's/(^EOL_|^)UNMAINTAINED_/\1/'); \
-	echo "Renaming unmaintained_boards/$$BOARD/$$BOARD.config to boards/$$BOARD/$$NEW_BOARD.config"; \
-	mkdir -p boards/$$BOARD; \
-	git mv unmaintained_boards/$$BOARD/$$BOARD.config boards/$$BOARD/$$NEW_BOARD.config; \
-	echo "Renaming boards/$$BOARD to boards/$$NEW_BOARD"; \
-	rm -rf boards/$$NEW_BOARD unmaintained_boards/$$BOARD; \
-	git mv boards/$$BOARD boards/$$NEW_BOARD; \
-	echo "Replacing $$BOARD with $$NEW_BOARD in .circleci/config.yml"; \
-	sed -i "s/$$BOARD/$$NEW_BOARD/g" .circleci/config.yml; \
-	echo "Board $$BOARD has been moved to tested status as $$NEW_BOARD"; \
-	echo "Please review and update .circleci/config.yml manually if needed"
+	@echo "Moving $(BOARD) from unmaintained to tested status"
+	@set -e; exec 9>.circleci/board-move.lock; flock 9; \
+	if [ -d "unmaintained_boards/$(BOARD)" ]; then SRC_DIR=unmaintained_boards; elif [ -d "boards/$(BOARD)" ]; then SRC_DIR=boards; else echo "Error: board $(BOARD) not found in boards/ or unmaintained_boards/"; exit 1; fi; \
+	NEW_BOARD=$$(echo "$(BOARD)" | sed -E 's/(^EOL_|^)UNMAINTAINED_/\1/'); \
+	DST_DIR=boards; \
+	if [ -e "$$DST_DIR/$$NEW_BOARD" ] && [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then echo "Error: destination $$DST_DIR/$$NEW_BOARD already exists"; exit 1; fi; \
+		ci_tmp=$$(mktemp .circleci/config.yml.XXXXXX); awk -v b="$(BOARD)" -v nb="$$NEW_BOARD" 'function trimv(s){sub(/^[[:space:]]*(name|target):[[:space:]]*/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function basev(s){s=trimv(s); sub(/[[:space:]]*\[[^]]*\][[:space:]]*$$/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function flush(i,raw,line,v){if(!n)return; for(i=1;i<=n;i++){raw=blk[i]; sub(/^#/,"",raw); if(hit){line=raw; if(match(raw,/^[[:space:]]*(name|target):/)){v=basev(raw); if(v==b) sub(b,nb,line)}; print line}else print blk[i]} delete blk; n=0; hit=0; inb=0} /^#?      - [^:]*:[[:space:]]*$$/{flush(); inb=1; blk[++n]=$$0; next} inb{if($$0 ~ /^#?          /){blk[++n]=$$0; raw=$$0; sub(/^#/,"",raw); if(raw ~ /^[[:space:]]*(name|target):/ && basev(raw)==b) hit=1; next} flush()} {print} END{flush()}' .circleci/config.yml > "$$ci_tmp" && sed -i -E 's/^(#?[[:space:]]*-[[:space:]]*[\x22\x27]?)$(BOARD)([\x22\x27]?[[:space:]]*(\[[^]]*\])?[\x22\x27]?[[:space:]]*)$$/\1'"$$NEW_BOARD"'\2/' "$$ci_tmp" || { rm -f "$$ci_tmp"; echo "Error: failed to stage .circleci/config.yml update for $(BOARD) -> $$NEW_BOARD; no files moved" >&2; exit 1; }; \
+	missing=$$(awk -v nb="$$NEW_BOARD" 'function trimv(s){sub(/^[[:space:]]*(name|target):[[:space:]]*/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function basev(s){s=trimv(s); sub(/[[:space:]]*\[[^]]*\][[:space:]]*$$/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function reqv(s){sub(/^[[:space:]]*-[[:space:]]*/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function endblk(){if(!inb)return; bactive[bn]=active; bname[bn]=jname; btarget[bn]=jtarget; for(i=1;i<=rn;i++) breq[bn,i]=rq[i]; breqn[bn]=rn; inb=0} /^#?      - [^:]*:[[:space:]]*$$/{endblk(); bn++; inb=1; active=($$0 !~ /^#/); k=$$0; sub(/^#?[[:space:]]*-[[:space:]]*/,"",k); sub(/:[[:space:]]*$$/,"",k); jname=k; jtarget=""; rn=0; inreq=0; next} inb{raw=$$0; sub(/^#/,"",raw); if(raw ~ /^          /){if(raw ~ /^[[:space:]]*name:[[:space:]]*/) jname=trimv(raw); else if(raw ~ /^[[:space:]]*target:[[:space:]]*/) jtarget=trimv(raw); if(raw ~ /^[[:space:]]*requires:[[:space:]]*$$/) inreq=1; else if(raw ~ /^[[:space:]]*[A-Za-z0-9_-]+:/ && raw !~ /^[[:space:]]*-[[:space:]]*/) inreq=0; if(inreq && raw ~ /^[[:space:]]*-[[:space:]]+/) rq[++rn]=reqv(raw); next} endblk()} END{endblk(); pi=0; for(i=1;i<=bn;i++) if(bactive[i] && (basev(bname[i])==nb || basev(btarget[i])==nb)) pi=i; if(!pi) exit 0; for(j=1;j<=breqn[pi];j++){ok=0; for(i=1;i<=bn;i++) if(bactive[i] && bname[i]==breq[pi,j]){ok=1; break} if(!ok){print breq[pi,j]; exit 1}} exit 0}' "$$ci_tmp") || { rm -f "$$ci_tmp"; echo "Error: refusing to promote $(BOARD) -> $$NEW_BOARD: required seed job '$$missing' is inactive; promote it first" >&2; exit 1; }; \
+	mkdir -p "$$DST_DIR"; \
+	if [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then git mv "$$SRC_DIR/$(BOARD)" "$$DST_DIR/$$NEW_BOARD" || { rm -f "$$ci_tmp"; exit 1; }; fi; \
+	if [ -f "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" ]; then \
+		sed -i -E '/^(export[[:space:]]+)?CONFIG_(COREBOOT|LINUX)_CONFIG=/!s/$(BOARD)/'"$$NEW_BOARD"'/g' "$$DST_DIR/$$NEW_BOARD/$(BOARD).config"; \
+		if [ "$(BOARD).config" != "$$NEW_BOARD.config" ]; then git mv "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" "$$DST_DIR/$$NEW_BOARD/$$NEW_BOARD.config" || { rm -f "$$ci_tmp"; echo "Error: board config rename failed for $(BOARD) -> $$NEW_BOARD; staged CI discarded, board files partially moved" >&2; exit 1; }; fi; \
+	fi; \
+	mv "$$ci_tmp" .circleci/config.yml || { rm -f "$$ci_tmp"; echo "Error: failed to install .circleci/config.yml for $(BOARD) -> $$NEW_BOARD; board files were already moved - restore CI manually or rerun after fixing" >&2; exit 1; }; \
+	if ! grep -qP '^[[:space:]]*(name|target):[[:space:]]*[\x22\x27]?'$$NEW_BOARD'[\x22\x27]?[[:space:]]*$$' .circleci/config.yml; then echo "Warning: no active CircleCI build job found for $$NEW_BOARD; add job manually if ROM publishing is desired"; fi; \
+	echo "Board $(BOARD) has been moved to tested status as $$NEW_BOARD"
 
 board.move_untested_to_unmaintained:
-	@echo "NEW_BOARD variable will move from UNTESTED_ to UNMAINTAINED_ from $(BOARD)"
-	@NEW_BOARD=$$(echo $(BOARD) | sed -E 's/(^EOL_|^)UNTESTED_/\1UNMAINTAINED_/'); \
-	echo "Renaming boards/$$BOARD to unmaintained_boards/$$NEW_BOARD"; \
-	mkdir -p unmaintained_boards; \
-	git mv boards/$$BOARD unmaintained_boards/$$NEW_BOARD; \
-	echo "Renaming unmaintained_boards/$$NEW_BOARD/$$BOARD.config to unmaintained_boards/$$NEW_BOARD/$$NEW_BOARD.config"; \
-	rm -rf boards/$$NEW_BOARD; \
-	git mv unmaintained_boards/$$NEW_BOARD/$$BOARD.config unmaintained_boards/$$NEW_BOARD/$$NEW_BOARD.config; \
-	echo "Replacing $$BOARD with $$NEW_BOARD in .circleci/config.yml. Delete manually entries"; \
-	sed -i "s/$$BOARD/$$NEW_BOARD/g" .circleci/config.yml
+	@echo "Moving $(BOARD) from UNTESTED to unmaintained status"
+	@set -e; exec 9>.circleci/board-move.lock; flock 9; \
+	if [ -d "boards/$(BOARD)" ]; then SRC_DIR=boards; elif [ -d "unmaintained_boards/$(BOARD)" ]; then SRC_DIR=unmaintained_boards; else echo "Error: board $(BOARD) not found in boards/ or unmaintained_boards/"; exit 1; fi; \
+	NEW_BOARD=$$(echo '$(BOARD)' | sed -E 's/^EOL_UNTESTED_/EOL_UNMAINTAINED_/; s/^UNTESTED_/UNMAINTAINED_/'); \
+	if awk -v b="$(BOARD)" 'function trimv(s){sub(/^[[:space:]]*(name|target):[[:space:]]*/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function basev(s){s=trimv(s); sub(/[[:space:]]*\[[^]]*\][[:space:]]*$$/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function reqv(s){sub(/^[[:space:]]*-[[:space:]]*/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function endblk(){if(!inb)return; bactive[bn]=active; bname[bn]=jname; btarget[bn]=jtarget; for(i=1;i<=rn;i++) breq[bn,i]=rq[i]; breqn[bn]=rn; inb=0} /^#?      - [^:]*:[[:space:]]*$$/{endblk(); bn++; inb=1; active=($$0 !~ /^#/); k=$$0; sub(/^#?[[:space:]]*-[[:space:]]*/,"",k); sub(/:[[:space:]]*$$/,"",k); jname=k; jtarget=""; rn=0; inreq=0; next} inb{raw=$$0; sub(/^#/,"",raw); if(raw ~ /^          /){if(raw ~ /^[[:space:]]*name:[[:space:]]*/) jname=trimv(raw); else if(raw ~ /^[[:space:]]*target:[[:space:]]*/) jtarget=trimv(raw); if(raw ~ /^[[:space:]]*requires:[[:space:]]*$$/) inreq=1; else if(raw ~ /^[[:space:]]*[A-Za-z0-9_-]+:/ && raw !~ /^[[:space:]]*-[[:space:]]*/) inreq=0; if(inreq && raw ~ /^[[:space:]]*-[[:space:]]+/) rq[++rn]=reqv(raw); next} endblk()} END{endblk(); for(i=1;i<=bn;i++) if(bactive[i] && (basev(bname[i])==b || basev(btarget[i])==b)) cand[bname[i]]=1; for(i=1;i<=bn;i++) if(bactive[i]) for(j=1;j<=breqn[i];j++) if(breq[i,j] in cand){f=1; exit} exit(f?0:1)}' .circleci/config.yml; then echo "Error: refusing to demote CI job targeting $(BOARD) while it is required by active jobs; reassign seed/dependent jobs in .circleci/config.yml before move" >&2; exit 1; fi; \
+	DST_DIR=unmaintained_boards; \
+	if [ -e "$$DST_DIR/$$NEW_BOARD" ] && [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then echo "Error: destination $$DST_DIR/$$NEW_BOARD already exists"; exit 1; fi; \
+		ci_tmp=$$(mktemp .circleci/config.yml.XXXXXX); awk -v b="$(BOARD)" -v nb="$$NEW_BOARD" 'function trimv(s){sub(/^[[:space:]]*(name|target):[[:space:]]*/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function basev(s){s=trimv(s); sub(/[[:space:]]*\[[^]]*\][[:space:]]*$$/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function flush(i,raw,line,v){if(!n)return; for(i=1;i<=n;i++){raw=blk[i]; sub(/^#/,"",raw); if(hit){line=raw; if(match(raw,/^[[:space:]]*(name|target):/)){v=basev(raw); if(v==b) sub(b,nb,line)}; print "#" line}else print blk[i]} delete blk; n=0; hit=0; inb=0} /^#?      - [^:]*:[[:space:]]*$$/{flush(); inb=1; blk[++n]=$$0; next} inb{if($$0 ~ /^#?          /){blk[++n]=$$0; raw=$$0; sub(/^#/,"",raw); if(raw ~ /^[[:space:]]*(name|target):/ && basev(raw)==b) hit=1; next} flush()} {print} END{flush()}' .circleci/config.yml > "$$ci_tmp" && sed -i -E 's/^(#?[[:space:]]*-[[:space:]]*[\x22\x27]?)$(BOARD)([\x22\x27]?[[:space:]]*(\[[^]]*\])?[\x22\x27]?[[:space:]]*)$$/\1'"$$NEW_BOARD"'\2/' "$$ci_tmp" || { rm -f "$$ci_tmp"; echo "Error: failed to stage .circleci/config.yml update for $(BOARD) -> $$NEW_BOARD; no files moved" >&2; exit 1; }; \
+	mkdir -p "$$DST_DIR"; \
+	if [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then git mv "$$SRC_DIR/$(BOARD)" "$$DST_DIR/$$NEW_BOARD" || { rm -f "$$ci_tmp"; exit 1; }; fi; \
+	if [ -f "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" ]; then \
+		sed -i -E '/^(export[[:space:]]+)?CONFIG_(COREBOOT|LINUX)_CONFIG=/!s/$(BOARD)/'"$$NEW_BOARD"'/g' "$$DST_DIR/$$NEW_BOARD/$(BOARD).config"; \
+		if [ "$(BOARD).config" != "$$NEW_BOARD.config" ]; then git mv "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" "$$DST_DIR/$$NEW_BOARD/$$NEW_BOARD.config" || { rm -f "$$ci_tmp"; echo "Error: board config rename failed for $(BOARD) -> $$NEW_BOARD; staged CI discarded, board files partially moved" >&2; exit 1; }; fi; \
+	fi; \
+	mv "$$ci_tmp" .circleci/config.yml || { rm -f "$$ci_tmp"; echo "Error: failed to install .circleci/config.yml for $(BOARD) -> $$NEW_BOARD; board files were already moved - restore CI manually or rerun after fixing" >&2; exit 1; }; \
+	echo "Operation completed for $(BOARD) -> $$NEW_BOARD (CircleCI build job commented out)"
 
 board.move_tested_to_untested:
-	@echo "NEW_BOARD variable will add UNTESTED_ prefix to $(BOARD)"
-	@NEW_BOARD=$$(echo $(BOARD) | sed -E 's/(^EOL_|^)/\1UNTESTED_/'); \
-	rm -rf boards/$${NEW_BOARD}; \
-	echo "Renaming boards/$(BOARD)/$(BOARD).config to boards/$(BOARD)/$${NEW_BOARD}.config"; \
-	git mv boards/$(BOARD)/$(BOARD).config boards/$(BOARD)/$${NEW_BOARD}.config; \
-	echo "Renaming boards/$(BOARD) to boards/$${NEW_BOARD}"; \
-	git mv boards/$(BOARD) boards/$${NEW_BOARD}; \
-	echo "Replacing $(BOARD) with $${NEW_BOARD} in .circleci/config.yml"; \
-	sed -i "s/$(BOARD)/$${NEW_BOARD}/g" .circleci/config.yml
+	@echo "Moving $(BOARD) from tested to UNTESTED status"
+	@set -e; exec 9>.circleci/board-move.lock; flock 9; \
+	if [ -d "boards/$(BOARD)" ]; then SRC_DIR=boards; elif [ -d "unmaintained_boards/$(BOARD)" ]; then SRC_DIR=unmaintained_boards; else echo "Error: board $(BOARD) not found in boards/ or unmaintained_boards/"; exit 1; fi; \
+	NEW_BOARD=$$(echo "$(BOARD)" | sed -E 's/(^EOL_|^)/\1UNTESTED_/'); \
+	DST_DIR=boards; \
+	if [ -e "$$DST_DIR/$$NEW_BOARD" ] && [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then echo "Error: destination $$DST_DIR/$$NEW_BOARD already exists"; exit 1; fi; \
+	ci_tmp=$$(mktemp .circleci/config.yml.XXXXXX); cp .circleci/config.yml "$$ci_tmp" && sed -i -E -e "s/^(#?[[:space:]]*(name|target):[[:space:]]*[\x22\x27]?)$(BOARD)([\x22\x27]?[[:space:]]*(\\[[^]]*\\])?[\x22\x27]?[[:space:]]*)$$/\\1$$NEW_BOARD\\3/" -e "s/^(#?[[:space:]]*-[[:space:]]*[\x22\x27]?)$(BOARD)([\x22\x27]?[[:space:]]*(\\[[^]]*\\])?[\x22\x27]?[[:space:]]*)$$/\\1$$NEW_BOARD\\2/" "$$ci_tmp" || { rm -f "$$ci_tmp"; echo "Error: failed to stage .circleci/config.yml update for $(BOARD) -> $$NEW_BOARD; no files moved" >&2; exit 1; }; \
+	mkdir -p "$$DST_DIR"; \
+	if [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then git mv "$$SRC_DIR/$(BOARD)" "$$DST_DIR/$$NEW_BOARD" || { rm -f "$$ci_tmp"; exit 1; }; fi; \
+	if [ -f "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" ]; then \
+		sed -i -E '/^(export[[:space:]]+)?CONFIG_(COREBOOT|LINUX)_CONFIG=/!s/$(BOARD)/'"$$NEW_BOARD"'/g' "$$DST_DIR/$$NEW_BOARD/$(BOARD).config"; \
+		if [ "$(BOARD).config" != "$$NEW_BOARD.config" ]; then git mv "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" "$$DST_DIR/$$NEW_BOARD/$$NEW_BOARD.config" || { rm -f "$$ci_tmp"; echo "Error: board config rename failed for $(BOARD) -> $$NEW_BOARD; staged CI discarded, board files partially moved" >&2; exit 1; }; fi; \
+	fi; \
+	mv "$$ci_tmp" .circleci/config.yml || { rm -f "$$ci_tmp"; echo "Error: failed to install .circleci/config.yml for $(BOARD) -> $$NEW_BOARD; board files were already moved - restore CI manually or rerun after fixing" >&2; exit 1; }; \
+	echo "Operation completed for $(BOARD) -> $$NEW_BOARD"
 
 board.move_tested_to_EOL:
-	@echo "NEW_BOARD variable will EOL_$(BOARD)"
-	@NEW_BOARD=EOL_$(BOARD); \
-	rm -rf boards/$${NEW_BOARD}; \
-	echo "Renaming boards/$(BOARD)/$(BOARD).config to boards/$(BOARD)/$${NEW_BOARD}.config"; \
-	git mv boards/$(BOARD)/$(BOARD).config boards/$(BOARD)/$${NEW_BOARD}.config; \
-	echo "Renaming boards/$(BOARD) to boards/$${NEW_BOARD}"; \
-	git mv boards/$(BOARD) boards/$${NEW_BOARD}; \
-	echo "Replacing $(BOARD) with $${NEW_BOARD} in .circleci/config.yml"; \
-	sed -i "s/$(BOARD)/$${NEW_BOARD}/g" .circleci/config.yml
+	@echo "Moving $(BOARD) to EOL status"
+	@set -e; exec 9>.circleci/board-move.lock; flock 9; \
+	if [ -d "boards/$(BOARD)" ]; then SRC_DIR=boards; elif [ -d "unmaintained_boards/$(BOARD)" ]; then SRC_DIR=unmaintained_boards; else echo "Error: board $(BOARD) not found in boards/ or unmaintained_boards/"; exit 1; fi; \
+	NEW_BOARD=EOL_$$(echo "$(BOARD)" | sed -E 's/^EOL_//'); \
+	DST_DIR=$$SRC_DIR; \
+	if [ -e "$$DST_DIR/$$NEW_BOARD" ] && [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then echo "Error: destination $$DST_DIR/$$NEW_BOARD already exists"; exit 1; fi; \
+	ci_tmp=$$(mktemp .circleci/config.yml.XXXXXX); cp .circleci/config.yml "$$ci_tmp" && sed -i -E -e "s/^(#?[[:space:]]*(name|target):[[:space:]]*[\x22\x27]?)$(BOARD)([\x22\x27]?[[:space:]]*(\\[[^]]*\\])?[\x22\x27]?[[:space:]]*)$$/\\1$$NEW_BOARD\\3/" -e "s/^(#?[[:space:]]*-[[:space:]]*[\x22\x27]?)$(BOARD)([\x22\x27]?[[:space:]]*(\\[[^]]*\\])?[\x22\x27]?[[:space:]]*)$$/\\1$$NEW_BOARD\\2/" "$$ci_tmp" || { rm -f "$$ci_tmp"; echo "Error: failed to stage .circleci/config.yml update for $(BOARD) -> $$NEW_BOARD; no files moved" >&2; exit 1; }; \
+	if [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then git mv "$$SRC_DIR/$(BOARD)" "$$DST_DIR/$$NEW_BOARD" || { rm -f "$$ci_tmp"; exit 1; }; fi; \
+	if [ -f "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" ]; then \
+		sed -i -E '/^(export[[:space:]]+)?CONFIG_(COREBOOT|LINUX)_CONFIG=/!s/$(BOARD)/'"$$NEW_BOARD"'/g' "$$DST_DIR/$$NEW_BOARD/$(BOARD).config"; \
+		if [ "$(BOARD).config" != "$$NEW_BOARD.config" ]; then git mv "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" "$$DST_DIR/$$NEW_BOARD/$$NEW_BOARD.config" || { rm -f "$$ci_tmp"; echo "Error: board config rename failed for $(BOARD) -> $$NEW_BOARD; staged CI discarded, board files partially moved" >&2; exit 1; }; fi; \
+	fi; \
+	mv "$$ci_tmp" .circleci/config.yml || { rm -f "$$ci_tmp"; echo "Error: failed to install .circleci/config.yml for $(BOARD) -> $$NEW_BOARD; board files were already moved - restore CI manually or rerun after fixing" >&2; exit 1; }; \
+	echo "Operation completed for $(BOARD) -> $$NEW_BOARD"
 
 board.move_tested_to_unmaintained:
 	@echo "Moving $(BOARD) from tested to unmaintained status"
-	@NEW_BOARD=$$(echo $(BOARD) | sed -E 's/(^EOL_|^)/\1UNMAINTAINED_/'); \
-	INCLUDE_BOARD=$$(grep "include \$$(pwd)/boards/" boards/$(BOARD)/$(BOARD).config | sed 's/.*boards\/\(.*\)\/.*/\1/'); \
-	NEW_INCLUDE_BOARD=UNMAINTAINED_$${INCLUDE_BOARD}; \
-	echo "Updating config file: boards/$(BOARD)/$(BOARD).config"; \
-	sed -i 's/$(BOARD)/'$${NEW_BOARD}'/g' boards/$(BOARD)/$(BOARD).config; \
-	if [ -n "$$INCLUDE_BOARD" ]; then \
-		sed -i 's/'$$INCLUDE_BOARD'/'$$NEW_INCLUDE_BOARD'/g' boards/$(BOARD)/$(BOARD).config; \
+	@set -e; exec 9>.circleci/board-move.lock; flock 9; \
+	if [ -d "boards/$(BOARD)" ]; then SRC_DIR=boards; elif [ -d "unmaintained_boards/$(BOARD)" ]; then SRC_DIR=unmaintained_boards; else echo "Error: board $(BOARD) not found in boards/ or unmaintained_boards/"; exit 1; fi; \
+	NEW_BOARD=$$(echo "$(BOARD)" | sed -E 's/(^EOL_|^)/\1UNMAINTAINED_/'); \
+	if awk -v b="$(BOARD)" 'function trimv(s){sub(/^[[:space:]]*(name|target):[[:space:]]*/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function basev(s){s=trimv(s); sub(/[[:space:]]*\[[^]]*\][[:space:]]*$$/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function reqv(s){sub(/^[[:space:]]*-[[:space:]]*/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function endblk(){if(!inb)return; bactive[bn]=active; bname[bn]=jname; btarget[bn]=jtarget; for(i=1;i<=rn;i++) breq[bn,i]=rq[i]; breqn[bn]=rn; inb=0} /^#?      - [^:]*:[[:space:]]*$$/{endblk(); bn++; inb=1; active=($$0 !~ /^#/); k=$$0; sub(/^#?[[:space:]]*-[[:space:]]*/,"",k); sub(/:[[:space:]]*$$/,"",k); jname=k; jtarget=""; rn=0; inreq=0; next} inb{raw=$$0; sub(/^#/,"",raw); if(raw ~ /^          /){if(raw ~ /^[[:space:]]*name:[[:space:]]*/) jname=trimv(raw); else if(raw ~ /^[[:space:]]*target:[[:space:]]*/) jtarget=trimv(raw); if(raw ~ /^[[:space:]]*requires:[[:space:]]*$$/) inreq=1; else if(raw ~ /^[[:space:]]*[A-Za-z0-9_-]+:/ && raw !~ /^[[:space:]]*-[[:space:]]*/) inreq=0; if(inreq && raw ~ /^[[:space:]]*-[[:space:]]+/) rq[++rn]=reqv(raw); next} endblk()} END{endblk(); for(i=1;i<=bn;i++) if(bactive[i] && (basev(bname[i])==b || basev(btarget[i])==b)) cand[bname[i]]=1; for(i=1;i<=bn;i++) if(bactive[i]) for(j=1;j<=breqn[i];j++) if(breq[i,j] in cand){f=1; exit} exit(f?0:1)}' .circleci/config.yml; then echo "Error: refusing to demote CI job targeting $(BOARD) while it is required by active jobs; reassign seed/dependent jobs in .circleci/config.yml before move" >&2; exit 1; fi; \
+	DST_DIR=unmaintained_boards; \
+	if [ -e "$$DST_DIR/$$NEW_BOARD" ] && [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then echo "Error: destination $$DST_DIR/$$NEW_BOARD already exists"; exit 1; fi; \
+		ci_tmp=$$(mktemp .circleci/config.yml.XXXXXX); awk -v b="$(BOARD)" -v nb="$$NEW_BOARD" 'function trimv(s){sub(/^[[:space:]]*(name|target):[[:space:]]*/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function basev(s){s=trimv(s); sub(/[[:space:]]*\[[^]]*\][[:space:]]*$$/,"",s); sub(/[[:space:]]*$$/,"",s); gsub(/^"|"$$/,"",s); gsub(/^\x27|\x27$$/,"",s); return s} function flush(i,raw,line,v){if(!n)return; for(i=1;i<=n;i++){raw=blk[i]; sub(/^#/,"",raw); if(hit){line=raw; if(match(raw,/^[[:space:]]*(name|target):/)){v=basev(raw); if(v==b) sub(b,nb,line)}; print "#" line}else print blk[i]} delete blk; n=0; hit=0; inb=0} /^#?      - [^:]*:[[:space:]]*$$/{flush(); inb=1; blk[++n]=$$0; next} inb{if($$0 ~ /^#?          /){blk[++n]=$$0; raw=$$0; sub(/^#/,"",raw); if(raw ~ /^[[:space:]]*(name|target):/ && basev(raw)==b) hit=1; next} flush()} {print} END{flush()}' .circleci/config.yml > "$$ci_tmp" && sed -i -E 's/^(#?[[:space:]]*-[[:space:]]*[\x22\x27]?)$(BOARD)([\x22\x27]?[[:space:]]*(\[[^]]*\])?[\x22\x27]?[[:space:]]*)$$/\1'"$$NEW_BOARD"'\2/' "$$ci_tmp" || { rm -f "$$ci_tmp"; echo "Error: failed to stage .circleci/config.yml update for $(BOARD) -> $$NEW_BOARD; no files moved" >&2; exit 1; }; \
+	mkdir -p "$$DST_DIR"; \
+	if [ "$$SRC_DIR/$(BOARD)" != "$$DST_DIR/$$NEW_BOARD" ]; then git mv "$$SRC_DIR/$(BOARD)" "$$DST_DIR/$$NEW_BOARD" || { rm -f "$$ci_tmp"; exit 1; }; fi; \
+	if [ -f "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" ]; then \
+		sed -i -E '/^(export[[:space:]]+)?CONFIG_(COREBOOT|LINUX)_CONFIG=/!s/$(BOARD)/'"$$NEW_BOARD"'/g' "$$DST_DIR/$$NEW_BOARD/$(BOARD).config"; \
+		if [ "$(BOARD).config" != "$$NEW_BOARD.config" ]; then git mv "$$DST_DIR/$$NEW_BOARD/$(BOARD).config" "$$DST_DIR/$$NEW_BOARD/$$NEW_BOARD.config" || { rm -f "$$ci_tmp"; echo "Error: board config rename failed for $(BOARD) -> $$NEW_BOARD; staged CI discarded, board files partially moved" >&2; exit 1; }; fi; \
 	fi; \
-	echo "Creating unmaintained_boards directory if it doesn't exist"; \
-	mkdir -p unmaintained_boards/$${NEW_BOARD}; \
-	echo "Moving and renaming config file to unmaintained_boards/$${NEW_BOARD}/$${NEW_BOARD}.config"; \
-	git mv boards/$(BOARD)/$(BOARD).config unmaintained_boards/$${NEW_BOARD}/$${NEW_BOARD}.config; \
-	echo "Moving board directory contents to unmaintained_boards/$${NEW_BOARD}"; \
-	git mv boards/$(BOARD)/* unmaintained_boards/$${NEW_BOARD}/; \
-	rmdir boards/$(BOARD); \
-	echo "Updating .circleci/config.yml"; \
-	sed -i "s/$(BOARD)/$${NEW_BOARD}/g" .circleci/config.yml; \
-	echo "Operation completed for $(BOARD) -> $${NEW_BOARD}"; \
-	echo "Please manually review and remove any unnecessary entries in .circleci/config.yml"
+	mv "$$ci_tmp" .circleci/config.yml || { rm -f "$$ci_tmp"; echo "Error: failed to install .circleci/config.yml for $(BOARD) -> $$NEW_BOARD; board files were already moved - restore CI manually or rerun after fixing" >&2; exit 1; }; \
+	echo "Operation completed for $(BOARD) -> $$NEW_BOARD (CircleCI build job commented out)"
+
 
 #Dev cycles helpers:
 
