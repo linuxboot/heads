@@ -113,6 +113,9 @@ if [ -r "$ISOSIG" ]; then
 fi
 
 if [ "$skip_unsigned_warning" != "y" ]; then
+	if [ "$CONFIG_RESTRICTED_BOOT" = "y" ]; then
+		DIE "Unsigned ISO boot not allowed with Restricted Boot."
+	fi
 	# No valid signature  --  prompt user with warning
 	WARN "No signature found for ISO"
 	if [ -x /bin/whiptail ]; then
