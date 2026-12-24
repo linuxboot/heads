@@ -2935,6 +2935,52 @@ detect_boot_device() {
 	return 1
 }
 
+# Collapse runs of whitespace to a single space and trim leading/trailing
+# spaces without interpreting quotes or backslashes (unlike xargs, which
+# strips quotes and fails on unmatched apostrophes).
+_squeeze_spaces() {
+	printf '%s' "$1" | tr '\t\n' '  ' | tr -s ' ' | sed -e 's/^ //' -e 's/ $//'
+	printf '\n'
+}
+
+# replace_literal HAYSTACK NEEDLE REPLACEMENT
+#   Print HAYSTACK to stdout with every literal occurrence of NEEDLE replaced
+#   by REPLACEMENT.  Matching is byte-identical: no regex, no glob, no eval,
+#   so NEEDLE and REPLACEMENT are always inert text.  An empty NEEDLE is a
+#   no-op (returns HAYSTACK unchanged); that guard is what lets the case/loop
+#   below terminate, since a zero-length match would otherwise loop forever.
+#   The loop exists because ${var%%pat} and ${var#pat} can each split off only
+#   the FIRST match of a fixed string per expansion; each pass therefore
+#   removes one occurrence and re-runs until none remain.  Only parameter
+#   expansion is used, never regex or eval, so untrusted text in any argument
+#   stays inert.
+replace_literal() {
+	local _rl_str="$1" _rl_needle="$2" _rl_repl="$3" _rl_out="" _rl_prefix
+	[ -z "$_rl_needle" ] && { printf '%s\n' "$_rl_str"; return 0; }
+	while :; do
+		case "$_rl_str" in
+			*"$_rl_needle"*)
+				_rl_prefix=${_rl_str%%"$_rl_needle"*}
+				_rl_out="${_rl_out}${_rl_prefix}${_rl_repl}"
+				_rl_str=${_rl_str#*"$_rl_needle"}
+				;;
+			*)
+				printf '%s\n' "${_rl_out}${_rl_str}"
+				return 0
+				;;
+		esac
+	done
+}
+
+# Print a parsed boot entry with unresolved GRUB variable references
+# (${name} or $name) removed and whitespace squeezed.  Boot configs on USB
+# media and ISOs are untrusted, so the entry must never be passed to eval:
+# "$(...)" or backticks in a menu title or kernel line would run as root.
+strip_boot_entry_vars() {
+	_squeeze_spaces "$(printf '%s\n' "$1" |
+		sed -e 's/\$[{][A-Za-z_][A-Za-z0-9_]*[}]//g' -e 's/\$[A-Za-z_][A-Za-z0-9_]*//g')"
+}
+
 scan_boot_options() {
 	TRACE_FUNC
 	local bootdir config option_file
