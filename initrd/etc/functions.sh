@@ -1176,16 +1176,19 @@ pause_recovery() {
 combine_configs() {
 	TRACE_FUNC
 	cat /etc/config* >/tmp/config
-	# Dynamic TPM detection overrides merged config: no TPM device means no TPM.
+	# Dynamic TPM detection overrides merged config when no TPM device is present.
 	# This also covers later re-combines (e.g. set_user_config) that re-source /tmp/config.
 	if [ ! -e /dev/tpm0 ]; then
-		DEBUG "No TPM device (/dev/tpm0) found; disabling CONFIG_TPM and CONFIG_TPM2_TOOLS"
-		if [ "$CONFIG_TPM" = "y" ]; then
-			WARN "CONFIG_TPM=y but /dev/tpm0 is absent; disabling TPM mode for this boot"
+		local declared_tpm
+		declared_tpm=$(grep -hE '^(export[[:space:]]+)?CONFIG_TPM=' /etc/config* 2>/dev/null | tail -n1 | sed -E 's/^(export[[:space:]]+)?CONFIG_TPM="?([^"]*)"?[[:space:]]*/\2/')
+		if [ "$declared_tpm" = "y" ]; then
+			WARN "No TPM device (/dev/tpm0) found, but board declares CONFIG_TPM=y; keeping CONFIG_TPM enabled so TPM/TOTP errors remain visible"
+		else
+			DEBUG "No TPM device (/dev/tpm0) found; disabling CONFIG_TPM and CONFIG_TPM2_TOOLS for no-TPM board"
+			sed -i '/^export CONFIG_TPM=/d;/^CONFIG_TPM=/d;/^export CONFIG_TPM2_TOOLS=/d;/^CONFIG_TPM2_TOOLS=/d' /tmp/config 2>/dev/null || true
+			echo 'export CONFIG_TPM="n"' >>/tmp/config
+			echo 'export CONFIG_TPM2_TOOLS="n"' >>/tmp/config
 		fi
-		sed -i '/^export CONFIG_TPM=/d;/^CONFIG_TPM=/d;/^export CONFIG_TPM2_TOOLS=/d;/^CONFIG_TPM2_TOOLS=/d' /tmp/config 2>/dev/null || true
-		echo 'export CONFIG_TPM="n"' >>/tmp/config
-		echo 'export CONFIG_TPM2_TOOLS="n"' >>/tmp/config
 	fi
 }
 

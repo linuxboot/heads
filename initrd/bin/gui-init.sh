@@ -1011,10 +1011,10 @@ show_boot_options_menu() {
 show_tpm_totp_hotp_options_menu() {
 	TRACE_FUNC
 	# The generate entry needs a TPM or a readable ROM (CONFIG_FLASH_OPTIONS)
-	# for the no-TPM secret derivation, and reset needs a TPM.
+	# plus /bin/hotp_verification for the no-TPM secret derivation, and reset needs a TPM.
 	local gen_entry=()
 	local reset_entry=()
-	if [ "$CONFIG_TPM" = "y" ] || [ -n "$CONFIG_FLASH_OPTIONS" ]; then
+	if [ "$CONFIG_TPM" = "y" ] || { [ -n "$CONFIG_FLASH_OPTIONS" ] && [ -x /bin/hotp_verification ]; }; then
 		gen_entry=('g' ' Generate new TOTP/HOTP secret')
 	fi
 	if [ "$CONFIG_TPM" = "y" ]; then
