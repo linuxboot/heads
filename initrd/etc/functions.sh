@@ -2972,6 +2972,19 @@ replace_literal() {
 	done
 }
 
+# replace_literal_line_start HAYSTACK NEEDLE REPLACEMENT
+#   Like replace_literal, but only replaces NEEDLE when it appears at the
+#   start of HAYSTACK or immediately after a newline.  Literal match, no
+#   regex, no eval.  Used for line-anchored marker upgrades.
+replace_literal_line_start() {
+	local _rl_str="$1" _rl_needle="$2" _rl_repl="$3" _rl_nl _rl_work _rl_out
+	[ -z "$_rl_needle" ] && { printf '%s\n' "$_rl_str"; return 0; }
+	_rl_nl=$(printf '\n')
+	_rl_work="${_rl_nl}${_rl_str}"
+	_rl_out=$(replace_literal "$_rl_work" "${_rl_nl}${_rl_needle}" "${_rl_nl}${_rl_repl}")
+	printf '%s\n' "${_rl_out#"${_rl_nl}"}"
+}
+
 # Print a parsed boot entry with unresolved GRUB variable references
 # (${name} or $name) removed and whitespace squeezed.  Boot configs on USB
 # media and ISOs are untrusted, so the entry must never be passed to eval:
