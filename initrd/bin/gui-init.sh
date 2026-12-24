@@ -441,7 +441,11 @@ confirm_hotp_generation() {
 				decrement_hotp_counter "$hotp_counter_value"; then
 				hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed, but the stored counter was rolled back to stay in sync with the $DONGLE_BRAND."
 			else
-				hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed. The stored counter could not be rolled back and is one step ahead of the $DONGLE_BRAND; its look-ahead window will absorb the difference on the next successful verification."
+				if [ "$CONFIG_TPM" = "y" ] && [ "$CONFIG_TPM2_TOOLS" != "y" ]; then
+					hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed. The stored counter could not be rolled back and its state is unknown; if verification later fails, the HOTP look-ahead window will absorb a single counter advance on the next successful verification, or regenerate the HOTP secret."
+				else
+					hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed. The stored counter could not be rolled back and is one step ahead of the $DONGLE_BRAND; its look-ahead window will absorb the difference on the next successful verification."
+				fi
 			fi
 			;;
 		*)

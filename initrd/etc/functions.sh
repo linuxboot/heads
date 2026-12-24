@@ -2192,7 +2192,24 @@ seal_tpm1_hotp_counter() {
 	read_totp_pcr "$PCR_FILE"
 	if ! tpmr.sh seal "$HOTP_COUNTER_FILE" "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$PCR_FILE" "$TPM_SIZE" ""; then
 		if [ "$seal_nonfatal" = "nonfatal" ]; then
-			WARN "Unable to write HOTP counter $hotp_counter_value to TPM1 NVRAM; the stored counter stays one step ahead. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
+			local readback_counter readback_file
+			readback_counter=""
+			readback_file="/tmp/hotp_counter_readback"
+			rm -f "$readback_file" 2>/dev/null
+			if tpmr.sh unseal "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$TPM_SIZE" "$readback_file" 2>/dev/null; then
+				IFS= read -r readback_counter < "$readback_file"
+			fi
+			rm -f "$readback_file" 2>/dev/null
+			if [ "$readback_counter" = "$hotp_counter_value" ]; then
+				WARN "TPM1 HOTP counter reseal reported failure, but read-back confirmed counter $hotp_counter_value is stored."
+				rm -f "$PCR_FILE" "$HOTP_COUNTER_FILE" 2>/dev/null
+				return 0
+			fi
+			if [[ "$readback_counter" =~ ^[0-9]+$ ]]; then
+				WARN "Unable to write HOTP counter $hotp_counter_value to TPM1 NVRAM (read-back shows $readback_counter); the stored counter state is unknown. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
+			else
+				WARN "Unable to write HOTP counter $hotp_counter_value to TPM1 NVRAM; the stored counter state is unknown because the TPM write may have succeeded before the failure was reported. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
+			fi
 			rm -f "$PCR_FILE" "$HOTP_COUNTER_FILE" 2>/dev/null
 			return 1
 		fi
@@ -2392,7 +2409,7 @@ decrement_hotp_counter() {
 		# DIEing out of the caller's shell, so the caller's look-ahead
 		# guidance runs.
 		seal_tpm1_hotp_counter "$hotp_counter_value" nonfatal || {
-			DEBUG "decrement_hotp_counter: TPM1 NVRAM seal failed; the stored counter stays one step ahead"
+			DEBUG "decrement_hotp_counter: TPM1 NVRAM seal failed; stored counter state is unknown"
 			return 1
 		}
 	fi
