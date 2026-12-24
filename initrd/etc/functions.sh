@@ -2198,11 +2198,43 @@ create_hotp_counter() {
 			DIE "Unable to create hotp counter file"
 		mount -o remount,ro /boot
 	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
-		local LABEL rc hotp_created_counter_id TPM2_HOTP_COUNTER_ID PCR_FILE
+		local LABEL rc hotp_created_counter_id TPM2_HOTP_COUNTER_ID PCR_FILE existing_attrs nvread_err
 		TPM2_HOTP_COUNTER_ID=11fe23d
 		LABEL="hotp_counter"
 		PCR_FILE="/tmp/secret/pcrf.bin"
+		nvread_err="/tmp/nvreadpublic_err"
 		read_totp_pcr "$PCR_FILE"
+		# The previous counter allocator could assign the fixed HOTP index
+		# to a rollback counter. Query the existing index attributes with the
+		# same tpm2 nvreadpublic mechanism the rollback preflight uses, and
+		# refuse to replace an index that belongs to rollback protection.
+		# nvreadpublic exits nonzero both when the index is absent and when
+		# it cannot be inspected, so capture stderr: only the TPM handle
+		# error confirms absence. Any other failure must not reach
+		# counter_delete with the index state unknown. An exit 0 with no
+		# output is equally an uninspected index: refuse rather than delete.
+		if existing_attrs="$(tpm2 nvreadpublic "0x$TPM2_HOTP_COUNTER_ID" 2>"$nvread_err")"; then
+			existing_attrs="$(echo "$existing_attrs" | tr '[:upper:]' '[:lower:]')"
+			if [ -z "$existing_attrs" ]; then
+				DEBUG "nvreadpublic exited 0 with no attributes for TPM index 0x$TPM2_HOTP_COUNTER_ID; not removing the existing counter"
+				rm -f "$PCR_FILE" "$nvread_err" 2>/dev/null
+				DIE "Unable to inspect the attributes of TPM index 0x$TPM2_HOTP_COUNTER_ID (nvreadpublic returned no data); the existing counter was not removed. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+			fi
+			if [ -n "$existing_attrs" ] &&
+				echo "$existing_attrs" | grep -q "authwrite" &&
+				! echo "$existing_attrs" | grep -q "policywrite"; then
+				DEBUG "TPM index 0x$TPM2_HOTP_COUNTER_ID carries rollback counter attributes; refusing to replace it"
+				rm -f "$PCR_FILE" "$nvread_err" 2>/dev/null
+				DIE "TPM index 0x$TPM2_HOTP_COUNTER_ID is used by the rollback counter; refusing to replace it. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and generate a new TOTP/HOTP secret."
+			fi
+		elif grep -q "the handle is not correct for the use" "$nvread_err" 2>/dev/null; then
+			DEBUG "No existing counter at TPM index 0x$TPM2_HOTP_COUNTER_ID; proceeding with counter creation"
+		else
+			DEBUG "Unable to inspect TPM index 0x$TPM2_HOTP_COUNTER_ID attributes; not removing the existing counter. nvreadpublic stderr: $(cat "$nvread_err" 2>/dev/null)"
+			rm -f "$PCR_FILE" "$nvread_err" 2>/dev/null
+			DIE "Unable to inspect the attributes of TPM index 0x$TPM2_HOTP_COUNTER_ID; the existing counter was not removed. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+		fi
+		rm -f "$nvread_err" 2>/dev/null
 		DEBUG "Invoking tpmr.sh counter_delete with label $LABEL"
 		# make sure the counter does not exist yet. if so delete it. errors are ignored.
 		tpmr.sh counter_delete -pwdc '' -la "$LABEL" -ix "$TPM2_HOTP_COUNTER_ID"
