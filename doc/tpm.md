@@ -163,7 +163,7 @@ unchanged; the TXT mechanism adds the DRTM capability on top of it.
 | 1 | unused by Heads | Read live at seal time — normally zero; coreboot's boot mode and HWID measurement features are not enabled |
 | 2 | coreboot SRTM | Boot block, ROM stage, RAM stage, Heads Linux kernel + initrd (payload), plus other loaded CBFS files (`bootsplash.jpg`, `fallback/*`) |
 | 3 | unused by Heads | Read live at seal time — normally zero; MRC cache runtime measurement is disabled |
-| 4 | Heads (`usb-init.sh`, `kexec-insert-key.sh`, `kexec-select-boot.sh`, `initrd/etc/functions.sh`) | Boot path: `"usb"` on USB boot, `"generic"` on normal boot (after the DUK is unsealed, to block further unsealing), `"recovery"` on entering the recovery shell. Sealing records the value before any of these extensions |
+| 4 | Heads (`usb-init.sh`, `usb-autoboot.sh`, `kexec-insert-key.sh`, `kexec-select-boot.sh`, `initrd/etc/functions.sh`) | Boot path: `"usb"` on USB boot, `"generic"` on normal boot (after the DUK is unsealed, to block further unsealing), `"recovery"` on entering the recovery shell. Sealing records the value before any of these extensions |
 | 5 | Heads `insmod` wrapper | Each loaded kernel module: parameters + binary content (default `MODULE_PCR=5`) |
 | 6 | Heads `qubes-measure-luks.sh` | LUKS header dump for each encrypted drive |
 | 7 | Heads `cbfs-init.sh`, `uefi-init.sh` | Each CBFS/UEFI file: filename then content (default `CONFIG_PCR=7`) — covers `config.user`, GPG keyring, user CBFS files, not UEFI Secure Boot state |
@@ -450,7 +450,7 @@ policy, or investigating why a seal/unseal operation fails.
 | Which coreboot version / fork a board uses | `modules/coreboot` + `boards/<board>/` | `CONFIG_COREBOOT_VERSION` in board config selects the coreboot source defined in `modules/coreboot` |
 | LUKS DUK sealing policy (which PCRs) | `initrd/bin/kexec-seal-key.sh` | `tpmr.sh seal` call and surrounding `pcrread` / `calcfuturepcr` calls; DEBUG comments explain each PCR |
 | TOTP/HOTP sealing policy (which PCRs) | `initrd/bin/seal-totp.sh` | `tpmr.sh seal` call; DEBUG messages explain why PCR 5 and PCR 6 are excluded |
-| PCR 4 (boot path) tracking | `initrd/bin/usb-init.sh`, `initrd/bin/kexec-insert-key.sh`, `initrd/bin/kexec-select-boot.sh`, `initrd/etc/functions.sh` | `tpmr.sh extend` calls with `"usb"`, `"generic"`, `"recovery"` |
+| PCR 4 (boot path) tracking | `initrd/bin/usb-init.sh`, `initrd/bin/usb-autoboot.sh`, `initrd/bin/kexec-insert-key.sh`, `initrd/bin/kexec-select-boot.sh`, `initrd/etc/functions.sh` | `tpmr.sh extend` calls with `"usb"`, `"generic"`, `"recovery"` |
 | PCR 5 (kernel modules) | `initrd/sbin/insmod.sh` | `MODULE_PCR` variable; default `MODULE_PCR=5`; each `insmod` extends PCR 5 |
 | PCR 6 (LUKS header) | `initrd/bin/qubes-measure-luks.sh` | `tpmr.sh extend` call against `/tmp/luksDump.txt` |
 | PCR 7 (CBFS / ROM files) | `initrd/bin/cbfs-init.sh`, `initrd/bin/uefi-init.sh` | `CONFIG_PCR` variable; default `CONFIG_PCR=7`; each extracted file extends PCR 7 |
