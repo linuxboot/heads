@@ -371,29 +371,29 @@ parse_option() {
 	#
 	# For display purposes, "kernel" is always the Linux kernel path
 	# (for Xen entries, extracted from field4, not the hypervisor in field3).
-	name=$(echo $option | cut -d\| -f1)
-	kexectype=$(echo $option | cut -d\| -f2)
-	field4=$(echo $option | cut -d\| -f4)
+	name=$(printf '%s\n' "$option" | cut -d\| -f1)
+	kexectype=$(printf '%s\n' "$option" | cut -d\| -f2)
+	field4=$(printf '%s\n' "$option" | cut -d\| -f4)
 
 	if [ "$kexectype" = "xen" ]; then
 		# Xen multiboot: hypervisor at field3 (ignored), kernel at field4.
 		# Extract the vmlinuz path, stripping "module " prefix and kernel params.
 		kernel=$(echo "$field4" | sed 's/^module //' | cut -d' ' -f1 | sed 's|^/*||')
 	else
-		kernel=$(echo $option | cut -d\| -f3 | sed 's/^kernel //')
+		kernel=$(printf '%s\n' "$option" | cut -d\| -f3 | sed 's/^kernel //')
 	fi
 
 	initrd=""; params=""
 	case "$field4" in
-		initrd*) initrd="${field4#initrd }"; params=$(echo $option | cut -d\| -f5 | sed 's/append //' | xargs) ;;
-		append*) params=$(echo "$field4" | sed 's/^append //' | xargs) ;;
+		initrd*) initrd="${field4#initrd }"; params=$(_squeeze_spaces "$(printf '%s\n' "$option" | cut -d\| -f5 | sed 's/append //')") ;;
+		append*) params=$(_squeeze_spaces "$(printf '%s\n' "$field4" | sed 's/^append //')") ;;
 		module*)
 			if [ "$kexectype" = "xen" ]; then
 				# field5 is the initramfs module path (no params).
-				initrd=$(echo $option | cut -d\| -f5 | sed 's/^module //')
+				initrd=$(printf '%s\n' "$option" | cut -d\| -f5 | sed 's/^module //')
 				initrd="${initrd%% *}"
 				# Kernel params are after the vmlinuz path in field4.
-				params=$(echo "$field4" | sed 's/^module //' | cut -d' ' -f2- | xargs)
+				params=$(_squeeze_spaces "$(printf '%s\n' "$field4" | sed 's/^module //' | cut -d' ' -f2-)")
 			else
 				# Non-Xen multiboot: field4 is the initramfs path.
 				initrd="${field4#module }"
@@ -564,7 +564,7 @@ fmt_display_params() {
 		-e 's|live-media=[^ ]*| |g' \
 		-e 's|  *| |g' \
 		-e 's|^ ||' \
-		-e 's| $||' | xargs
+		-e 's| $||'
 }
 
 # Format kernel/initrd for menu display: "[path | path]"
