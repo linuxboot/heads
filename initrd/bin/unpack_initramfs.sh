@@ -26,8 +26,81 @@ INITRAMFS_ARCHIVE="$1"
 DEST_DIR="$2"
 shift
 shift
-# rest of args go to cpio, can specify filename patterns
-CPIO_ARGS=("$@")
+# Remaining positional parameters "$@" go to cpio as optional filename patterns.
+
+CPIO_SAFE_FLAG=""
+if cpio --help 2>&1 | grep -q -- '--no-absolute-filenames'; then
+	CPIO_SAFE_FLAG="--no-absolute-filenames"
+fi
+
+# Detect '..' path components in newc/crc (070701/070702) cpio member names.
+# Walks cpio records by header fields (namesize/filesize) and validates only
+# member names, so file contents cannot trigger false positives.  Returns 0
+# (unsafe) when a traversal component is found, 1 when clean.  Reads the full
+# stream so callers do not see SIGPIPE under pipefail.
+cpio_stream_has_dotdot() {
+	od -An -v -tx1 2>/dev/null | awk '
+	function hd(h,   i,c,v,cl) {
+		v=0; h=tolower(h)
+		for (i=1; i<=length(h); i++) {
+			c=substr(h,i,1)
+			cl=index("0123456789abcdef",c)-1
+			if (cl<0) cl=0
+			v=v*16+cl
+		}
+		return v
+	}
+	function od2a(h,  i,out) {
+		out=""
+		for (i=1; i<=length(h); i+=2) out=out sprintf("%c", hd(substr(h,i,2)))
+		return out
+	}
+	function hdfield(h) { return hd(od2a(h)) }
+	function al4(n) { if (n%4==0) return 0; return 4-(n%4) }
+	BEGIN { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0; bad=0 }
+	{
+		line=$0
+		gsub(/^[ \t]+/,"",line)
+		n=split(line,a,/ +/)
+		for (i=1; i<=n; i++) {
+			b=a[i]
+			if (b=="") continue
+			if (st=="HDR") {
+				if (got==0 && b=="00") continue
+				hdr=hdr b; got++
+				if (got==need) {
+					magic=substr(hdr,1,12)
+					if (magic!="303730373031" && magic!="303730373032") { st="DRAIN"; continue }
+					namesize=hdfield(substr(hdr,189,16))
+					filesize=hdfield(substr(hdr,109,16))
+					namehex=""; namenul=0; got=0; need=namesize; st="NAME"
+					if (need==0) { st="NPAD"; need=al4(110); got=0 }
+				}
+			} else if (st=="NAME") {
+				got++
+				if (b!="00" && !namenul) namehex=namehex b
+				if (b=="00") namenul=1
+				if (got==need) {
+					lh=length(namehex)
+					if (namehex=="2e2e" || substr(namehex,1,6)=="2e2e2f" || (lh>=6 && substr(namehex,lh-5)=="2f2e2e") || index(namehex,"2f2e2e2f")>0) bad=1
+					if (tolower(namehex)=="545241494c4552212121") { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0; continue }
+					np=al4(110+namesize); got=0; need=np; st="NPAD"
+					if (need==0) { got=0; need=filesize+al4(filesize); st="DATA"; if (need==0) { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0 } }
+				}
+			} else if (st=="NPAD") {
+				got++
+				if (got==need) { got=0; need=filesize+al4(filesize); st="DATA"; if (need==0) { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0 } }
+			} else if (st=="DATA") {
+				got++
+				if (got==need) { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0 }
+			} else if (st=="DRAIN") {
+				# consume remaining bytes to avoid SIGPIPE
+			}
+		}
+	}
+	END { exit (bad ? 0 : 1) }
+	'
+}
 
 # Consume zero bytes, the first nonzero byte read (if any) is repeated on stdout
 consume_zeros() {
@@ -49,7 +122,11 @@ unpack_cpio() {
 		# GNU cpio exits non-zero when trailing data follows the TRAILER entry
 		# in a concatenated multi-segment archive.  BusyBox cpio ignores it.
 		# Accept either exit code  --  extraction was successful either way.
-		cpio -i -d "${CPIO_ARGS[@]}" 2>/dev/null || true
+		if [ -n "$CPIO_SAFE_FLAG" ]; then
+			cpio -i -d "$CPIO_SAFE_FLAG" "$@" 2>/dev/null || true
+		else
+			cpio -i -d "$@" 2>/dev/null || true
+		fi
 	)
 }
 
@@ -59,11 +136,40 @@ unpack_first_segment() {
 	unpack_archive="$1"
 	dest_dir="$2"
 	rest_archive="$3"
+	shift 3
 
 	mkdir -p "$dest_dir"
 
 	# peek the beginning of the file to determine what type of content is next
 	magic="$(dd if="$unpack_archive" bs=6 count=1 status=none 2>/dev/null | tohex_plain)"
+
+	# When using BusyBox cpio (no --no-absolute-filenames flag), scan raw cpio
+	# headers before extracting so untrusted ISO initramfs archives with '..'
+	# entries cannot traverse out of $dest_dir into the Heads rootfs.
+	if [ -z "$CPIO_SAFE_FLAG" ]; then
+		case "$magic" in
+		303730373031* | 303730373032*)
+			if cpio_stream_has_dotdot <"$unpack_archive"; then
+				DIE "Refusing initramfs archive with '..' path traversal"
+			fi
+			;;
+		1f8b* | 1f9e*)
+			if (gunzip <"$unpack_archive" 2>/dev/null || true) | cpio_stream_has_dotdot; then
+				DIE "Refusing initramfs archive with '..' path traversal"
+			fi
+			;;
+		fd37*)
+			if (unxz <"$unpack_archive" 2>/dev/null || true) | cpio_stream_has_dotdot; then
+				DIE "Refusing initramfs archive with '..' path traversal"
+			fi
+			;;
+		28b5*)
+			if (zstd-decompress -d <"$unpack_archive" 2>/dev/null || zstd -d <"$unpack_archive" 2>/dev/null || true) | cpio_stream_has_dotdot; then
+				DIE "Refusing initramfs archive with '..' path traversal"
+			fi
+			;;
+		esac
+	fi
 
 	# read this segment of the archive, then write the rest to the next file
 	(
@@ -88,26 +194,24 @@ unpack_first_segment() {
 				# TRAILER namesize is always 11 ("TRAILER!!!\0") and filesize
 				# is 0.  Entry size = ROUNDUP(110 + 11, 4) = 124 bytes.
 				_seg_end=$((_trailer_off + 124))
-				dd bs="$_seg_end" count=1 status=none 2>/dev/null | (
-					cd "$dest_dir" && cpio -i -d "${CPIO_ARGS[@]}" 2>/dev/null
-				) || true
+				dd bs="$_seg_end" count=1 status=none 2>/dev/null | unpack_cpio "$@" || true
 				cat || true
 			else
-				unpack_cpio
+				unpack_cpio "$@"
 				cat || true
 			fi
 			;;
 		1f8b* | 1f9e*) # gzip
 			DEBUG "archive segment $magic: gzip"
-			gunzip | unpack_cpio
+			gunzip | unpack_cpio "$@"
 			;;
 		fd37*) # xz
 			DEBUG "archive segment $magic: xz"
-			unxz | unpack_cpio
+			unxz | unpack_cpio "$@"
 			;;
 		28b5*) # zstd
 			DEBUG "archive segment $magic: zstd"
-			(zstd-decompress -d 2>/dev/null || zstd -d 2>/dev/null || true) | unpack_cpio
+			(zstd-decompress -d 2>/dev/null || zstd -d 2>/dev/null || true) | unpack_cpio "$@"
 			;;
 		*) # unknown
 			DIE "Can't decompress initramfs archive, unknown type: $magic"
@@ -152,7 +256,7 @@ trap 'rm -f "$rest_archive" "$next_segment"' EXIT
 
 # Break when there is no remaining data
 while [ -s "$next_archive" ]; do
-	unpack_first_segment "$next_archive" "$DEST_DIR" "$rest_archive"
+	unpack_first_segment "$next_archive" "$DEST_DIR" "$rest_archive" "$@"
 	mv "$rest_archive" "$next_segment"
 	# next_archive and next_segment point to the same file after the mv;
 	# keep them in sync so both reference the correct current segment.
