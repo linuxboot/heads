@@ -2136,28 +2136,33 @@ preflight_rollback_counter_before_reseal() {
 	fi
 }
 
-# Read PCR 0-3, calcfuturepcr 4, and read pcr 7
+# Read PCR 0-3, calcfuturepcr 4, and read pcr 7.
+# Fail as soon as any tpmr.sh call fails: the exit status must reflect
+# every intermediate command, not only the final pcrread, so callers
+# never mistake a partial PCR file for a complete one. The success path
+# is unchanged: same commands, same PCR file bytes.
 read_totp_pcr() {
 	local PCR_FILE
 	PCR_FILE=${1:-"/tmp/secret/pcrf.bin"}
 	DEBUG "Sealing to TPM with actual state of PCR0-3"
-	tpmr.sh pcrread 0 "$PCR_FILE"
-	tpmr.sh pcrread -a 1 "$PCR_FILE"
-	tpmr.sh pcrread -a 2 "$PCR_FILE"
-	tpmr.sh pcrread -a 3 "$PCR_FILE"
+	tpmr.sh pcrread 0 "$PCR_FILE" || return $?
+	tpmr.sh pcrread -a 1 "$PCR_FILE" || return $?
+	tpmr.sh pcrread -a 2 "$PCR_FILE" || return $?
+	tpmr.sh pcrread -a 3 "$PCR_FILE" || return $?
 	DEBUG "Sealing to TPM with boot state of PCR4 (Going to recovery shell extends PCR4)"
 	# pcr 4 is expected to either:
 	#  zero on bare coreboot+linuxboot on x86 (before any boot path extend)
 	#  already extended on ppc64 per BOOTKERNEL (skiboot) which boots heads.
 	# Read from event log to catch both cases, even when called from recovery shell.
-	tpmr.sh calcfuturepcr 4 >>"$PCR_FILE"
+	tpmr.sh calcfuturepcr 4 >>"$PCR_FILE" || return $?
 	# pcr 5 (kernel modules loaded) is not measured at sealing/unsealing of totp
 	DEBUG "Sealing to TPM neglecting PCR5 involvement (Dynamically loaded kernel modules are not firmware integrity attestation related)"
 	# pcr 6 (drive LUKS header) is not measured at sealing/unsealing of totp
 	DEBUG "Sealing to TPM without PCR6 involvement (LUKS header consistency is not firmware integrity attestation related)"
 	# pcr 7 is containing measurements of user injected stuff in cbfs
 	DEBUG "Sealing to TPM with actual state of PCR7 (User injected stuff in cbfs)"
-	tpmr.sh pcrread -a 7 "$PCR_FILE"
+	tpmr.sh pcrread -a 7 "$PCR_FILE" || return $?
+	return 0
 }
 
 # create or reseal incremented HOTP counter to TPM1.2 boards
@@ -2177,7 +2182,10 @@ seal_tpm1_hotp_counter() {
 	hotp_counter_value="$1"
 	echo "$hotp_counter_value" > "$HOTP_COUNTER_FILE" || DIE "Unable to write hotp counter value to tmp file"
 	INFO "TPM: Reading PCR values for HOTP counter sealing policy"
-	read_totp_pcr "$PCR_FILE"
+	if ! read_totp_pcr "$PCR_FILE"; then
+		rm -f "$PCR_FILE" 2>/dev/null
+		DIE "Unable to read TPM PCR values for the HOTP counter; it was not sealed to TPM1 NVRAM. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
+	fi
 	if ! tpmr.sh seal "$HOTP_COUNTER_FILE" "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$PCR_FILE" "$TPM_SIZE" ""; then
 		DIE "Unable to increment HOTP counter to TPM1 NVRAM; reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
 	fi
@@ -2202,7 +2210,10 @@ create_hotp_counter() {
 		TPM2_HOTP_COUNTER_ID=11fe23d
 		LABEL="hotp_counter"
 		PCR_FILE="/tmp/secret/pcrf.bin"
-		read_totp_pcr "$PCR_FILE"
+		if ! read_totp_pcr "$PCR_FILE"; then
+			rm -f "$PCR_FILE" 2>/dev/null
+			DIE "Unable to read TPM PCR values for the HOTP counter; it was not created. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+		fi
 		DEBUG "Invoking tpmr.sh counter_delete with label $LABEL"
 		# make sure the counter does not exist yet. if so delete it. errors are ignored.
 		tpmr.sh counter_delete -pwdc '' -la "$LABEL" -ix "$TPM2_HOTP_COUNTER_ID"
@@ -2308,7 +2319,10 @@ increment_hotp_counter() {
 		local TPM2_HOTP_COUNTER_ID PCR_FILE
 		TPM2_HOTP_COUNTER_ID=11fe23d
 		PCR_FILE="/tmp/secret/pcrf.bin"
-		read_totp_pcr "$PCR_FILE"
+		if ! read_totp_pcr "$PCR_FILE"; then
+			rm -f "$PCR_FILE" 2>/dev/null
+			DIE "Unable to read TPM PCR values for the HOTP counter; it was not incremented. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+		fi
 		DEBUG "increment_tpm_counter: TPM2 incrementing HOTP counter $TPM2_HOTP_COUNTER_ID"
 		if ! (
 			set -o pipefail
