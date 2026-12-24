@@ -193,3 +193,20 @@ The coreboot console messages are stored in the CBMEM region
 and can be read by the Linux payload with the `cbmem --console | less`
 command.  There is lots of interesting data about the state of the
 system.
+
+## Sponsors and funding
+
+Heads development has been supported by:
+
+- 2017-04-12 — Purism — partnership to integrate Heads into Librem laptops (GlobeNewswire, 2017-04-12). https://www.globenewswire.com/news-release/2017/04/12/1334097/0/en/security-researcher-trammell-hudson-and-device-maker-purism-join-forces-to-set-a-new-standard-for-security-focused-laptops.html
+- 2018-01 — Linux Foundation / Open Compute Project — project hosting (Linux Journal). https://www.linuxjournal.com/content/foss-project-spotlight-linuxboot
+- 2019-06 — NLnet Foundation — Accessible security (NGI0 PET, 2019-06 — 2022-10). https://nlnet.nl/project/AccessibleSecurity/
+- 2022-06 — NLnet Foundation — Heads-OpenPGP (NGI Assure, 2022-06 — 2024-08). https://nlnet.nl/project/AuthenticatedHeads/
+- 2022-10 — NLnet Foundation — TPM 2.0 for Heads (NGI Assure, 2022-10 — 2023-11). https://nlnet.nl/project/HEADS-TPM2.0/
+- 2024-04 — NLnet Foundation — Flashkeeper (NGI Zero Core, 2024-04 — 2026-12). https://nlnet.nl/project/Flashkeeper/
+- 2025-02-05 — Novacustom — $10,000 contribution (2025-02-05). https://novacustom.com/annoucements/novacustom-contributes-10-000-usd-to-heads-firmware/
+- 2026-04 — NLnet Foundation — LinuxBoot for all (NGI0 Commons Fund, from 2026-04). https://nlnet.nl/project/LinuxBoot4all/
+- 2026 — FLOSS/fund — $15,000 award (2026). [![FLOSS/fund badge](https://floss.fund/static/badge.svg)](https://floss.fund/)
+- 2026 — CodeRabbit — code review sponsorship (2026-10). [![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/linuxboot/heads?utm_source=oss&utm_medium=github&utm_campaign=linuxboot%2Fheads&labelColor=171717&color=FF570A&label=CodeRabbit+Reviews)](https://www.coderabbit.ai)
+
+Ongoing community funding channels: [GitHub Sponsors (tlaurion)](https://github.com/sponsors/tlaurion) and [Open Collective (Insurgo)](https://opencollective.com/insurgo). Originally created by Trammell Hudson (osresearch.net).

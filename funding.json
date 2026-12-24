@@ -31,7 +31,7 @@
         "linuxboot",
         "coreboot",
         "heads",
-        "TPM",
+        "tpm",
         "measured-boot",
         "linux"
       ]
