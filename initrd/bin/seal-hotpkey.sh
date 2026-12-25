@@ -107,7 +107,8 @@ restore_saved_hotp_counter() {
 		mount -o remount,ro /boot 2>/dev/null || true
 	fi
 }
-trap restore_saved_hotp_counter EXIT INT TERM
+trap restore_saved_hotp_counter EXIT
+trap 'exit 1' INT TERM
 hotp_initialize_guarded() {
 	# Once hotp_initialize is attempted, a failure does not prove the dongle is
 	# unchanged (set may have succeeded before check failed), so do not restore.

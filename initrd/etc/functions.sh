@@ -1180,7 +1180,8 @@ combine_configs() {
 	# This also covers later re-combines (e.g. set_user_config) that re-source /tmp/config.
 	if [ ! -e /dev/tpm0 ]; then
 		local declared_tpm
-		declared_tpm=$(grep -hE '^(export[[:space:]]+)?CONFIG_TPM=' /etc/config* 2>/dev/null | tail -n1 | sed -E 's/^(export[[:space:]]+)?CONFIG_TPM="?([^"]*)"?[[:space:]]*/\2/')
+		# Read the effective merged value with shell assignment semantics.
+		declared_tpm=$( ( . /tmp/config >/dev/null 2>&1; printf '%s' "${CONFIG_TPM-}" ) )
 		if [ "$declared_tpm" = "y" ]; then
 			WARN "No TPM device (/dev/tpm0) found, but board declares CONFIG_TPM=y; keeping CONFIG_TPM enabled so TPM/TOTP errors remain visible"
 		else
