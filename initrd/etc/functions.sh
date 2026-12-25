@@ -2165,27 +2165,29 @@ preflight_rollback_counter_before_reseal() {
 }
 
 # Read PCR 0-3, calcfuturepcr 4, and read pcr 7
+# Stops and returns failure on the first failed step, so that a later
+# successful read cannot mask an earlier failure.
 read_totp_pcr() {
 	local PCR_FILE
 	PCR_FILE=${1:-"/tmp/secret/pcrf.bin"}
 	DEBUG "Sealing to TPM with actual state of PCR0-3"
-	tpmr.sh pcrread 0 "$PCR_FILE"
-	tpmr.sh pcrread -a 1 "$PCR_FILE"
-	tpmr.sh pcrread -a 2 "$PCR_FILE"
-	tpmr.sh pcrread -a 3 "$PCR_FILE"
+	tpmr.sh pcrread 0 "$PCR_FILE" || return 1
+	tpmr.sh pcrread -a 1 "$PCR_FILE" || return 1
+	tpmr.sh pcrread -a 2 "$PCR_FILE" || return 1
+	tpmr.sh pcrread -a 3 "$PCR_FILE" || return 1
 	DEBUG "Sealing to TPM with boot state of PCR4 (Going to recovery shell extends PCR4)"
 	# pcr 4 is expected to either:
 	#  zero on bare coreboot+linuxboot on x86 (before any boot path extend)
 	#  already extended on ppc64 per BOOTKERNEL (skiboot) which boots heads.
 	# Read from event log to catch both cases, even when called from recovery shell.
-	tpmr.sh calcfuturepcr 4 >>"$PCR_FILE"
+	tpmr.sh calcfuturepcr 4 >>"$PCR_FILE" || return 1
 	# pcr 5 (kernel modules loaded) is not measured at sealing/unsealing of totp
 	DEBUG "Sealing to TPM neglecting PCR5 involvement (Dynamically loaded kernel modules are not firmware integrity attestation related)"
 	# pcr 6 (drive LUKS header) is not measured at sealing/unsealing of totp
 	DEBUG "Sealing to TPM without PCR6 involvement (LUKS header consistency is not firmware integrity attestation related)"
 	# pcr 7 is containing measurements of user injected stuff in cbfs
 	DEBUG "Sealing to TPM with actual state of PCR7 (User injected stuff in cbfs)"
-	tpmr.sh pcrread -a 7 "$PCR_FILE"
+	tpmr.sh pcrread -a 7 "$PCR_FILE" || return 1
 }
 
 # create or reseal incremented HOTP counter to TPM1.2 boards
@@ -2244,10 +2246,20 @@ create_hotp_counter() {
 		mount -o remount,ro /boot
 	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
 		local LABEL rc hotp_created_counter_id TPM2_HOTP_COUNTER_ID PCR_FILE
+		local PCR_FILE_EXPECTED_SIZE
+		# Six sha256 PCR digests (PCRs 0, 1, 2, 3, 4 and 7), 32 bytes each.
+		PCR_FILE_EXPECTED_SIZE=192
 		TPM2_HOTP_COUNTER_ID=11fe23d
 		LABEL="hotp_counter"
 		PCR_FILE="/tmp/secret/pcrf.bin"
-		read_totp_pcr "$PCR_FILE"
+		# Remove the existing counter only after the PCR values that seal
+		# its replacement have been collected completely.
+		if ! read_totp_pcr "$PCR_FILE" ||
+			[ "$(wc -c <"$PCR_FILE" 2>/dev/null || echo 0)" -ne "$PCR_FILE_EXPECTED_SIZE" ]; then
+			DEBUG "PCR collection incomplete; not removing the existing counter at index $TPM2_HOTP_COUNTER_ID"
+			rm -f "$PCR_FILE" 2>/dev/null
+			DIE "Unable to collect complete TPM PCR values for the HOTP counter; the existing counter was not removed. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+		fi
 		DEBUG "Invoking tpmr.sh counter_delete with label $LABEL"
 		# make sure the counter does not exist yet. if so delete it. errors are ignored.
 		tpmr.sh counter_delete -pwdc '' -la "$LABEL" -ix "$TPM2_HOTP_COUNTER_ID"
