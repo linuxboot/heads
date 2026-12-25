@@ -246,25 +246,34 @@ generate_totp_hotp() {
 		TRACE_FUNC
 		/bin/seal-hotpkey.sh ||
 			DIE "Failed to generate HOTP secret"
-	elif /bin/seal-totp.sh "$BOARD_NAME" "$tpm_owner_passphrase"; then
-		if [ -x /bin/hotp_verification ]; then
-			# If we have a TPM and a HOTP USB Security dongle
-			if [ "$CONFIG_TOTP_SKIP_QRCODE" != y ]; then
-				INPUT "Once you have scanned the QR code, press Enter to configure your $DONGLE_BRAND"
-			fi
-			TRACE_FUNC
-			/bin/seal-hotpkey.sh || DIE "Failed to generate HOTP secret"
-		else
-			if [ "$CONFIG_TOTP_SKIP_QRCODE" != y ]; then
-				INPUT "Once you have scanned the QR code, press Enter to continue"
-			fi
-		fi
-		clear
 	else
-		# seal-totp.sh already printed an explanatory error (e.g. missing
-		# primary handle) and guided the user to reset the TPM.  Don't add
-		# confusing generic warnings here, just propagate failure.
-		return 1
+		# Refuse before seal-totp.sh replaces the TOTP secret when a TPM2
+		# HOTP counter index belongs to rollback protection (or cannot be
+		# inspected), so TOTP and HOTP cannot diverge. create_hotp_counter()
+		# keeps this check as defense in depth.
+		if [ "$CONFIG_TPM" = "y" ] && [ -x /bin/hotp_verification ]; then
+			check_hotp_counter_index_safe_for_reseal
+		fi
+		if /bin/seal-totp.sh "$BOARD_NAME" "$tpm_owner_passphrase"; then
+			if [ -x /bin/hotp_verification ]; then
+				# If we have a TPM and a HOTP USB Security dongle
+				if [ "$CONFIG_TOTP_SKIP_QRCODE" != y ]; then
+					INPUT "Once you have scanned the QR code, press Enter to configure your $DONGLE_BRAND"
+				fi
+				TRACE_FUNC
+				/bin/seal-hotpkey.sh || DIE "Failed to generate HOTP secret"
+			else
+				if [ "$CONFIG_TOTP_SKIP_QRCODE" != y ]; then
+					INPUT "Once you have scanned the QR code, press Enter to continue"
+				fi
+			fi
+			clear
+		else
+			# seal-totp.sh already printed an explanatory error (e.g. missing
+			# primary handle) and guided the user to reset the TPM.  Don't add
+			# confusing generic warnings here, just propagate failure.
+			return 1
+		fi
 	fi
 }
 

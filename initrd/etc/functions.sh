@@ -2233,6 +2233,44 @@ seal_tpm1_hotp_counter() {
 	return 0
 }
 
+# Preflight: refuse TPM2 HOTP reseal when the fixed HOTP index belongs to
+# rollback protection or cannot be inspected. Read-only; does not delete.
+# Dies on refusal so callers cannot reseal TOTP before this is resolved.
+check_hotp_counter_index_safe_for_reseal() {
+	TRACE_FUNC
+	[ "$CONFIG_TPM" = "y" ] || return 0
+	[ "$CONFIG_TPM2_TOOLS" = "y" ] || return 0
+	[ -x /bin/hotp_verification ] || return 0
+
+	local TPM2_HOTP_COUNTER_ID existing_attrs nvread_err
+	TPM2_HOTP_COUNTER_ID=11fe23d
+	nvread_err="/tmp/nvreadpublic_err"
+
+	if existing_attrs="$(tpm2 nvreadpublic "0x$TPM2_HOTP_COUNTER_ID" 2>"$nvread_err")"; then
+		existing_attrs="$(echo "$existing_attrs" | tr '[:upper:]' '[:lower:]')"
+		if [ -z "$existing_attrs" ]; then
+			DEBUG "nvreadpublic exited 0 with no attributes for TPM index 0x$TPM2_HOTP_COUNTER_ID; refusing reseal"
+			rm -f "$nvread_err" 2>/dev/null
+			DIE "Unable to inspect the attributes of TPM index 0x$TPM2_HOTP_COUNTER_ID (nvreadpublic returned no data); refusing TOTP/HOTP reseal before the existing counter is replaced. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+		fi
+		if [ -n "$existing_attrs" ] &&
+			echo "$existing_attrs" | grep -q "authwrite" &&
+			! echo "$existing_attrs" | grep -q "policywrite"; then
+			DEBUG "TPM index 0x$TPM2_HOTP_COUNTER_ID carries rollback counter attributes; refusing reseal"
+			rm -f "$nvread_err" 2>/dev/null
+			DIE "TPM index 0x$TPM2_HOTP_COUNTER_ID is used by the rollback counter; refusing to replace it. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and generate a new TOTP/HOTP secret."
+		fi
+	elif grep -q "the handle is not correct for the use" "$nvread_err" 2>/dev/null; then
+		DEBUG "No existing counter at TPM index 0x$TPM2_HOTP_COUNTER_ID; safe to proceed with reseal"
+	else
+		DEBUG "Unable to inspect TPM index 0x$TPM2_HOTP_COUNTER_ID attributes; refusing reseal. nvreadpublic stderr: $(cat "$nvread_err" 2>/dev/null)"
+		rm -f "$nvread_err" 2>/dev/null
+		DIE "Unable to inspect the attributes of TPM index 0x$TPM2_HOTP_COUNTER_ID; refusing TOTP/HOTP reseal before the existing counter is replaced. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+	fi
+	rm -f "$nvread_err" 2>/dev/null
+	return 0
+}
+
 # create the hotp_counter initialized with 0
 create_hotp_counter() {
 	TRACE_FUNC
@@ -2252,6 +2290,11 @@ create_hotp_counter() {
 		TPM2_HOTP_COUNTER_ID=11fe23d
 		LABEL="hotp_counter"
 		PCR_FILE="/tmp/secret/pcrf.bin"
+		# The previous counter allocator could assign the fixed HOTP index
+		# to a rollback counter. Refuse before collecting PCR values or
+		# deleting anything. gui-init.sh also preflights this before
+		# seal-totp.sh so TOTP is not resealed when HOTP will be refused.
+		check_hotp_counter_index_safe_for_reseal
 		# Remove the existing counter only after the PCR values that seal
 		# its replacement have been collected completely.
 		if ! read_totp_pcr "$PCR_FILE" ||
