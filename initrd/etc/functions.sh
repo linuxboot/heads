@@ -2695,9 +2695,12 @@ secret_from_rom_hash() {
 
 	INFO "TPM not detected; measuring ROM directly"
 
-	# Read the ROM if we haven't read it yet
+	# Read the ROM if we haven't read it yet. FLASH_READ_NO_RECOVERY makes
+	# flash.sh return nonzero instead of opening the recovery shell; the
+	# touched-but-empty file is removed so a retry re-reads it.
 	if [ ! -f "${ROM_IMAGE}" ]; then
-		flash.sh -r "${ROM_IMAGE}" >/dev/null 2>&1 || return 1
+		FLASH_READ_NO_RECOVERY=1 flash.sh -r "${ROM_IMAGE}" >/dev/null 2>&1 \
+			|| { rm -f "${ROM_IMAGE}"; return 1; }
 	fi
 
 	sha256sum "${ROM_IMAGE}" | cut -f1 -d ' ' | fromhex_plain
