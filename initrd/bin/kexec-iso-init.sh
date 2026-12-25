@@ -1037,40 +1037,66 @@ _expand_iso_param_vars() {
 	# Single-pass scanner over the original text: emit replacements and
 	# advance past each matched token so inserted values are never rescanned
 	# (a value containing $DEV must not be re-expanded). No eval, no regex.
-	local _val="$1" _dlr='$' _out="" _rest _ch
+	# Only complete identifiers are matched: $VAR is replaced only when the
+	# character following it is not an identifier character (or end of input).
+	local _val="$1" _dlr='$' _out="" _rest _ch _rem
 	_rest="$_val"
 	while [ -n "$_rest" ]; do
+		# braced forms: the braces delimit the complete identifier
 		case "$_rest" in
 			"${_dlr}{ISO_PATH}"*)
 				_out="${_out}${ISO_PATH}"
 				_rest=${_rest#"${_dlr}{ISO_PATH}"}
-				;;
-			"${_dlr}ISO_PATH"*)
-				_out="${_out}${ISO_PATH}"
-				_rest=${_rest#"${_dlr}ISO_PATH"}
+				continue
 				;;
 			"${_dlr}{DEV_UUID}"*)
 				_out="${_out}${DEV_UUID}"
 				_rest=${_rest#"${_dlr}{DEV_UUID}"}
-				;;
-			"${_dlr}DEV_UUID"*)
-				_out="${_out}${DEV_UUID}"
-				_rest=${_rest#"${_dlr}DEV_UUID"}
+				continue
 				;;
 			"${_dlr}{DEV}"*)
 				_out="${_out}${DEV}"
 				_rest=${_rest#"${_dlr}{DEV}"}
-				;;
-			"${_dlr}DEV"*)
-				_out="${_out}${DEV}"
-				_rest=${_rest#"${_dlr}DEV"}
-				;;
-			*)
-				_ch=${_rest%"${_rest#?}"}
-				_out="${_out}${_ch}"
-				_rest=${_rest#?}
+				continue
 				;;
 		esac
+		# bare forms: replace only when followed by a non-identifier char or end
+		if [ "${_rest#"${_dlr}DEV_UUID"}" != "$_rest" ]; then
+			_rem=${_rest#"${_dlr}DEV_UUID"}
+			_ch=${_rem%"${_rem#?}"}
+			case "$_ch" in
+				''|[!A-Za-z0-9_])
+					_out="${_out}${DEV_UUID}"
+					_rest="$_rem"
+					continue
+					;;
+			esac
+		fi
+		if [ "${_rest#"${_dlr}ISO_PATH"}" != "$_rest" ]; then
+			_rem=${_rest#"${_dlr}ISO_PATH"}
+			_ch=${_rem%"${_rem#?}"}
+			case "$_ch" in
+				''|[!A-Za-z0-9_])
+					_out="${_out}${ISO_PATH}"
+					_rest="$_rem"
+					continue
+					;;
+			esac
+		fi
+		if [ "${_rest#"${_dlr}DEV"}" != "$_rest" ]; then
+			_rem=${_rest#"${_dlr}DEV"}
+			_ch=${_rem%"${_rem#?}"}
+			case "$_ch" in
+				''|[!A-Za-z0-9_])
+					_out="${_out}${DEV}"
+					_rest="$_rem"
+					continue
+					;;
+			esac
+		fi
+		_ch=${_rest%"${_rest#?}"}
+		_out="${_out}${_ch}"
+		_rest=${_rest#?}
 	done
 	printf '%s\n' "$_out"
 }
