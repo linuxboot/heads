@@ -79,6 +79,10 @@ handle_mode() {
 		TPM_PASS=$CUSTOM_SINGLE_PASS
 		# User doesn't know this passphrase, really badger them to record it
 		MAKE_USER_RECORD_PASSPHRASES=y
+		# OEM Factory Reset mode ('o'): random diceware PINs are generated and
+		# recorded by the user. Use a distinct GPG identity so default-PIN
+		# auto-reuse never matches this mode.
+		GPG_USER_NAME="OEM Diceware Key"
 
 		title_text="OEM Factory Reset Mode"
 		;;
@@ -89,6 +93,8 @@ handle_mode() {
 		TPM_PASS=$ADMIN_PIN
 		# User doesn't know this passphrase, really badger them to record it
 		MAKE_USER_RECORD_PASSPHRASES=y
+		# Re-Ownership mode uses random PINs; keep default OEM Key identity so
+		# the questionnaire can replace it with real user identity.
 
 		title_text="User Re-Ownership Mode"
 		;;
@@ -127,7 +133,10 @@ if [[ "$CONFIG_BOARD_NAME" == qemu-* ]] && [[ "$DONGLE_BRAND" == "Canokey" ]]; t
 	RSA_KEY_LENGTH=2048
 fi
 
-GPG_USER_NAME="OEM Key"
+# Default/no-mode factory reset provisions factory default PINs and keeps the
+# "OEM Key" identity. seal-hotpkey may auto-reuse the default admin PIN only
+# when the caller confirms defaults are in effect.
+GPG_USER_NAME="${GPG_USER_NAME:-OEM Key}"
 GPG_KEY_NAME=$(date +%Y%m%d%H%M%S)
 GPG_USER_MAIL="oem-${GPG_KEY_NAME}@example.com"
 GPG_USER_COMMENT="OEM-generated key"
@@ -673,12 +682,15 @@ generate_checksums() {
 			sha256sum /tmp/counter-"$TPM_COUNTER" >/boot/kexec_rollback.txt 2>/dev/null ||
 				whiptail_error_die "Unable to create rollback file"
 		fi
+	fi
 
-		# If HOTP is enabled from board config, create HOTP counter
-		if [ -x /bin/hotp_verification ]; then
-			## needs to exist for initial call to unseal-hotp.sh
-			echo "0" >/boot/kexec_hotp_counter
-		fi
+	# Recreate HOTP counter on no-TPM boards after rm /boot/kexec* above.
+	# On TPM boards the HOTP counter lives in TPM NVRAM and is created during
+	# HOTP secret generation.
+	if [ -x /bin/hotp_verification ] && [ "$CONFIG_TPM" != "y" ]; then
+		create_hotp_counter
+		# create_hotp_counter leaves /boot read-only; remount rw for remaining steps.
+		mount -o remount,rw /boot || whiptail_error_die "Unable to mount /boot"
 	fi
 
 	# set default boot option only if no LUKS TPM Disk Unlock Key previously set
