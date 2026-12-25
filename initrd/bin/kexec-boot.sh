@@ -60,7 +60,7 @@ fi
 fix_file_path() {
 	if [ "$printfiles" = "y" ]; then
 		# output file relative to local boot directory
-		printf '.%s\n' "$firstval"
+		printf '%s\0' ".$firstval"
 	fi
 
 	filepath="$bootdir$firstval"
