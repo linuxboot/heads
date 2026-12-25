@@ -813,7 +813,7 @@ set_default_boot_option() {
 
 	# validate boot option
 	(cd /boot && /bin/kexec-boot.sh -b "/boot" -e "$entry" -f |
-		xargs sha256sum >$hash_file 2>/dev/null) ||
+		xargs -0 -r sha256sum >$hash_file 2>/dev/null) ||
 		whiptail_error_die "Failed to create hashes of boot files"
 
 	TRACE_FUNC

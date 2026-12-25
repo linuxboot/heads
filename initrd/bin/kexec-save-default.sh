@@ -302,7 +302,7 @@ echo "$entry" >"$stagedir/kexec_default.$index.txt"
 	# the boot-side gate must refuse.  The result is an empty manifest, which
 	# is refused below at save time.
 	kexec-boot.sh -b "$bootdir" -e "$entry" -f |
-		xargs -r sha256sum >"$stagedir/kexec_default_hashes.txt" ||
+		xargs -0 -r sha256sum >"$stagedir/kexec_default_hashes.txt" ||
 		hash_pipeline_exit=$?
 	exit $hash_pipeline_exit
 ) || DIE "Failed to create hashes of boot files"
