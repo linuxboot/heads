@@ -39,7 +39,7 @@ fi
 # (unsafe) when a traversal component is found, 1 when clean.  Reads the full
 # stream so callers do not see SIGPIPE under pipefail.
 cpio_stream_has_dotdot() {
-	od -An -v -tx1 2>/dev/null | awk '
+	hexdump -v -e '1/1 "%02x "' 2>/dev/null | awk '
 	function hd(h,   i,c,v,cl) {
 		v=0; h=tolower(h)
 		for (i=1; i<=length(h); i++) {
