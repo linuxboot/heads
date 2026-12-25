@@ -134,9 +134,15 @@ TRACE_FUNC
 # Check when the signing key was created to consider trying the default PIN
 # (Note: we must avoid using gpg --card-status here as the Nitrokey firmware
 # locks up, https://github.com/Nitrokey/nitrokey-pro-firmware/issues/54)
-gpg_key_create_time="$(gpg --list-keys --with-colons | grep -m 1 '^pub:' | cut -d: -f6)"
-gpg_key_create_time="${gpg_key_create_time:-0}"
-DEBUG "Signature key was created at $(date -d "@$gpg_key_create_time")"
+gpg_key_create_time="$(gpg --list-keys --with-colons 2>/dev/null | grep -m 1 '^pub:' | cut -d: -f6)"
+case "$gpg_key_create_time" in
+	''|*[!0-9]*) gpg_key_create_time=0 ;;
+esac
+if [ "$gpg_key_create_time" -gt 0 ]; then
+	DEBUG "Signature key was created at $(date -d "@$gpg_key_create_time")"
+else
+	DEBUG "Signature key creation time unavailable"
+fi
 now_date="$(date '+%s')"
 
 # Get the number of HOTP related PIN retry attempts remaining.
@@ -163,21 +169,29 @@ show_pin_retries() {
 }
 
 # Auto-try the factory default admin PIN only for a fresh OEM Key identity
-# with an untouched retry counter. "OEM Diceware Key" (OEM Factory Reset
-# mode, random PINs) does not contain the contiguous "OEM Key" string.
+# with an untouched retry counter. The GPG UID includes the comment and email
+# ("OEM Key (OEM-generated key) <oem-...>"), so match "OEM Key" as a substring.
+# "OEM Diceware Key" (OEM Factory Reset mode, random PINs) does not contain the
+# contiguous "OEM Key" string.
 admin_pin="12345678"
 month_secs="$((30 * 24 * 60 * 60))"
 gpg_user_name="$(gpg --list-keys --with-colons 2>/dev/null | grep -m 1 '^uid:' | cut -d: -f10)"
+key_age_display="unknown"
+if [ "$gpg_key_create_time" -gt 0 ]; then
+	key_age_display="$(( (now_date - gpg_key_create_time) / 86400 ))d"
+fi
 admin_pin_status=1
-if [ "$gpg_user_name" != "OEM Key" ] || [ "$((now_date - gpg_key_create_time))" -gt "$month_secs" ]; then
-	DEBUG "Not trying default PIN ($admin_pin): key_age=$(($((now_date - gpg_key_create_time)) / 86400))d, name='$gpg_user_name'"
+if ! printf '%s\n' "$gpg_user_name" | grep -Fq 'OEM Key'; then
+	DEBUG "Not trying default PIN ($admin_pin): non-OEM identity '$gpg_user_name'"
+elif [ "$gpg_key_create_time" -gt 0 ] && [ "$((now_date - gpg_key_create_time))" -gt "$month_secs" ]; then
+	DEBUG "Not trying default PIN ($admin_pin): key_age=$key_age_display, name='$gpg_user_name'"
 elif [ -z "$admin_pin_retries" ]; then
 	DEBUG "Not trying default PIN ($admin_pin): PIN retry counter unavailable"
 elif [ "$admin_pin_retries" -lt 3 ]; then
 	DEBUG "Not trying default PIN ($admin_pin): only $admin_pin_retries attempt(s) left"
 else
 	STATUS "Trying ${prompt_message} PIN to seal HOTP secret on $DONGLE_BRAND (default PIN; change it after setup)"
-	DEBUG "Attempting default PIN: key_age=$(($((now_date - gpg_key_create_time)) / 86400))d, GPG name='$gpg_user_name'"
+	DEBUG "Attempting default PIN: key_age=$key_age_display, GPG name='$gpg_user_name'"
 	# NK3 requires physical touch confirmation for the initialize operation
 	if [ "$DONGLE_BRAND" = "Nitrokey 3" ]; then
 		NOTE "Nitrokey 3 requires physical presence: touch the dongle when prompted"
