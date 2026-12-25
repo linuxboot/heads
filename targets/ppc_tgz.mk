@@ -27,7 +27,7 @@ $(board_build)/$(OUTPUT_PREFIX).tgz: \
 	# the package is byte-identical for a given commit regardless of the
 	# build host's clock. tar is written to a temp file before gzip so a tar
 	# failure is not masked by gzip's exit status.
-	cd $(board_build)/pkg && TAR_OPTIONS= tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u=rw,go=r -cf $@.tar * && GZIP= gzip -n < $@.tar > $@.tmp && rm -f $@.tar && mv -f $@.tmp $@ || { rm -rf $@.tar $@.tmp $(board_build)/pkg; exit 1; }
+	cd $(board_build)/pkg && export LC_ALL=C && TAR_OPTIONS= tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u=rw,go=r -cf $@.tar * && GZIP= gzip -n < $@.tar > $@.tmp && rm -f $@.tar && mv -f $@.tmp $@ || { rm -rf $@.tar $@.tmp $(board_build)/pkg; exit 1; }
 	rm -r $(board_build)/pkg
 
 # Manifest appends run in the report target (not the tgz recipe) so they
