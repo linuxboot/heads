@@ -144,13 +144,6 @@ else
 	echo 1 >/proc/sys/vm/panic_on_oom
 fi
 
-# set CONFIG_TPM dynamically off before init if no TPM device is present
-if [ ! -e /dev/tpm0 ]; then
-	DEBUG "No TPM device (/dev/tpm0) found; disabling CONFIG_TPM and CONFIG_TPM2_TOOLS"
-	CONFIG_TPM='n'
-	CONFIG_TPM2_TOOLS='n'
-fi
-
 #Specify whiptail background colors cues under FBWhiptail only
 if [ -x /bin/fbwhiptail ]; then
 	export BG_COLOR_WARNING="${CONFIG_WARNING_BG_COLOR:-"--background-gradient 0 0 0 150 125 0"}"

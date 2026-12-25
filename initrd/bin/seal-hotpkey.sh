@@ -34,14 +34,6 @@ else
 	mount_boot || exit 1
 fi
 
-create_hotp_counter || DIE "Unable to create HOTP counter in TPM"
-# we have to re-read it because the value might not be 1 for TPM2 as there may have been a former counter
-# and we will initialize at least at that value
-if ! hotp_counter_value="$(read_hotp_counter)"; then
-	# fail_unseal was already called now we just exit
-	exit 1
-fi
-
 # HOTP configuration requires USB token access.
 STATUS "Preparing USB security dongle access for HOTP configuration"
 enable_usb
@@ -75,6 +67,11 @@ query_pin_retries() {
 			eval "$var_name=\$counter"
 			return 0
 		fi
+		# NK3 reports "PIN is not set" before first Secrets app PIN setup.
+		if echo "$info" | grep -q "PIN is not set"; then
+			eval "$var_name="
+			return 0
+		fi
 		# Dongle is present but counter is missing — slot not configured.
 		DIE "$DONGLE_BRAND HOTP slot is not configured"
 	done
@@ -98,6 +95,37 @@ STATUS_OK "$DONGLE_BRAND is present for HOTP setup"
 detect_usb_security_dongle_branding
 DEBUG "$DONGLE_BRAND detected via USB VID:PID"
 
+# create_hotp_counter() initializes the counter to 1.
+HOTP_COUNTER_SAVED=""
+HOTP_COUNTER_PREV=""
+HOTP_COUNTER_RESTORE_PENDING="n"
+restore_saved_hotp_counter() {
+	if [ "$HOTP_COUNTER_RESTORE_PENDING" = "y" ] && [ "$HOTP_COUNTER_SAVED" = "y" ]; then
+		HOTP_COUNTER_RESTORE_PENDING="n"
+		mount -o remount,rw /boot 2>/dev/null || true
+		printf '%s\n' "$HOTP_COUNTER_PREV" > /boot/kexec_hotp_counter 2>/dev/null || true
+		mount -o remount,ro /boot 2>/dev/null || true
+	fi
+}
+trap restore_saved_hotp_counter EXIT
+trap 'exit 1' INT TERM
+hotp_initialize_guarded() {
+	# Once hotp_initialize is attempted, a failure does not prove the dongle is
+	# unchanged (set may have succeeded before check failed), so do not restore.
+	HOTP_COUNTER_RESTORE_PENDING="n"
+	hotp_initialize "$@"
+}
+if [ "$CONFIG_TPM" != "y" ] && [ -r /boot/kexec_hotp_counter ]; then
+	HOTP_COUNTER_PREV="$(cat /boot/kexec_hotp_counter)"
+	HOTP_COUNTER_SAVED="y"
+	HOTP_COUNTER_RESTORE_PENDING="y"
+fi
+create_hotp_counter || DIE "Unable to create HOTP counter"
+if ! hotp_counter_value="$(read_hotp_counter)"; then
+	# fail_unseal was already called now we just exit
+	exit 1
+fi
+
 # Truncate the secret if it is longer than the maximum HOTP secret
 truncate_max_bytes 20 "$HOTP_SECRET"
 
@@ -106,9 +134,15 @@ TRACE_FUNC
 # Check when the signing key was created to consider trying the default PIN
 # (Note: we must avoid using gpg --card-status here as the Nitrokey firmware
 # locks up, https://github.com/Nitrokey/nitrokey-pro-firmware/issues/54)
-gpg_key_create_time="$(gpg --list-keys --with-colons | grep -m 1 '^pub:' | cut -d: -f6)"
-gpg_key_create_time="${gpg_key_create_time:-0}"
-DEBUG "Signature key was created at $(date -d "@$gpg_key_create_time")"
+gpg_key_create_time="$(gpg --list-keys --with-colons 2>/dev/null | grep -m 1 '^pub:' | cut -d: -f6)"
+case "$gpg_key_create_time" in
+	''|*[!0-9]*) gpg_key_create_time=0 ;;
+esac
+if [ "$gpg_key_create_time" -gt 0 ]; then
+	DEBUG "Signature key was created at $(date -d "@$gpg_key_create_time")"
+else
+	DEBUG "Signature key creation time unavailable"
+fi
 now_date="$(date '+%s')"
 
 # Get the number of HOTP related PIN retry attempts remaining.
@@ -127,34 +161,44 @@ hotpkey_fw_display "$HOTP_TOKEN_INFO" "$DONGLE_BRAND"
 # prompt_message is already set for the device type (NK3 vs older), reuse it.
 show_pin_retries() {
 	query_pin_retries admin_pin_retries "$DONGLE_BRAND" 3
-	STATUS "$DONGLE_BRAND ${prompt_message} PIN retries remaining: $(pin_color "$admin_pin_retries")${admin_pin_retries}\033[0m"
+	if [ -n "$admin_pin_retries" ]; then
+		STATUS "$DONGLE_BRAND ${prompt_message} PIN retries remaining: $(pin_color "$admin_pin_retries")${admin_pin_retries}\033[0m"
+	else
+		STATUS "$DONGLE_BRAND ${prompt_message} PIN retries remaining: unknown"
+	fi
 }
 
-# Try the factory default admin PIN only when the GPG key still has the
-# OEM default name ("OEM Key"), meaning the user hasn't customized the
-# dongle yet.  The GPG name is readable without consuming PIN attempts,
-# unlike probing via hotp_initialize which burns a retry.
-# Always require at least 3 PIN attempts remaining as a safety floor.
+# Auto-try the factory default admin PIN only for a fresh OEM Key identity
+# with an untouched retry counter. The GPG UID includes the comment and email
+# ("OEM Key (OEM-generated key) <oem-...>"), so match "OEM Key" as a substring.
+# "OEM Diceware Key" (OEM Factory Reset mode, random PINs) does not contain the
+# contiguous "OEM Key" string.
 admin_pin="12345678"
 month_secs="$((30 * 24 * 60 * 60))"
 gpg_user_name="$(gpg --list-keys --with-colons 2>/dev/null | grep -m 1 '^uid:' | cut -d: -f10)"
+key_age_display="unknown"
+if [ "$gpg_key_create_time" -gt 0 ]; then
+	key_age_display="$(( (now_date - gpg_key_create_time) / 86400 ))d"
+fi
 admin_pin_status=1
-if [ "$gpg_user_name" != "OEM Key" ] || [ "$((now_date - gpg_key_create_time))" -gt "$month_secs" ]; then
-	DEBUG "Not trying default PIN ($admin_pin): key_age=$(($((now_date - gpg_key_create_time)) / 86400))d, name='$gpg_user_name'"
+if ! printf '%s\n' "$gpg_user_name" | grep -Fq 'OEM Key'; then
+	DEBUG "Not trying default PIN ($admin_pin): non-OEM identity '$gpg_user_name'"
+elif [ "$gpg_key_create_time" -gt 0 ] && [ "$((now_date - gpg_key_create_time))" -gt "$month_secs" ]; then
+	DEBUG "Not trying default PIN ($admin_pin): key_age=$key_age_display, name='$gpg_user_name'"
+elif [ -z "$admin_pin_retries" ]; then
+	DEBUG "Not trying default PIN ($admin_pin): PIN retry counter unavailable"
 elif [ "$admin_pin_retries" -lt 3 ]; then
 	DEBUG "Not trying default PIN ($admin_pin): only $admin_pin_retries attempt(s) left"
 else
-	STATUS "Trying factory default PIN ($admin_pin) to seal HOTP secret on $DONGLE_BRAND"
-	DEBUG "Attempting default PIN: key_age=$(($((now_date - gpg_key_create_time)) / 86400))d, GPG name='$gpg_user_name'"
+	STATUS "Trying ${prompt_message} PIN to seal HOTP secret on $DONGLE_BRAND (default PIN; change it after setup)"
+	DEBUG "Attempting default PIN: key_age=$key_age_display, GPG name='$gpg_user_name'"
 	# NK3 requires physical touch confirmation for the initialize operation
 	if [ "$DONGLE_BRAND" = "Nitrokey 3" ]; then
 		NOTE "Nitrokey 3 requires physical presence: touch the dongle when prompted"
 	fi
 	#TODO: silence the output of hotp_initialize once https://github.com/Nitrokey/nitrokey-hotp-verification/issues/41 is fixed
-	#hotp_initialize "$admin_pin" $HOTP_SECRET $hotp_counter_value "$DONGLE_BRAND" >/dev/null 2>&1
-	#There are more calls of hotp_initialize below
 	STATUS "Writing HOTP secret to $DONGLE_BRAND"
-	hotp_initialize "$admin_pin" $HOTP_SECRET "$hotp_counter_value" "$DONGLE_BRAND"
+	hotp_initialize_guarded "$admin_pin" $HOTP_SECRET "$hotp_counter_value" "$DONGLE_BRAND"
 	admin_pin_status="$?"
 	if [ "$admin_pin_status" -eq 0 ]; then
 		STATUS_OK "HOTP secret written to $DONGLE_BRAND"
@@ -204,7 +248,7 @@ if [ "$admin_pin_status" -ne 0 ]; then
 		else
 			INPUT "Wrong PIN - re-enter your $DONGLE_BRAND ${prompt_message} PIN (attempt $tries/$max_attempts):" -r -s admin_pin
 		fi
-		if hotp_initialize "$admin_pin" $HOTP_SECRET "$hotp_counter_value" "$DONGLE_BRAND"; then
+		if hotp_initialize_guarded "$admin_pin" $HOTP_SECRET "$hotp_counter_value" "$DONGLE_BRAND"; then
 			break
 		fi
 		if [ "$tries" -eq "$max_attempts" ]; then
@@ -235,8 +279,11 @@ fi
 # HOTP key no longer needed
 shred -n 10 -z -u "$HOTP_SECRET" 2>/dev/null
 
-# Make sure our counter is incremented ahead of the next check
-increment_hotp_counter "$hotp_counter_value" > /dev/null || DIE "Unable to increment hotp counter"
+# hotp_initialize sets the dongle counter and verifies once; a
+# successful check advances the dongle to C+1. Keep stored counter in
+# sync so the next unseal-hotp check uses the same value.
+increment_hotp_counter "$hotp_counter_value" >/dev/null || \
+	DIE "Unable to increment hotp counter"
 
 STATUS_OK "$DONGLE_BRAND initialized successfully"
 
