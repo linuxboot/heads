@@ -437,7 +437,7 @@ update_hotp() {
 		return
 	fi
 
-	local hotp_token_info hotp_exit attempt
+	local hotp_token_info
 
 	if [ "$CONFIG_TPM" != "y" ] && ! grep -q /boot /proc/mounts; then
 		# A /boot entry can exist without being mounted (for example
@@ -494,6 +494,23 @@ update_hotp() {
 		BG_COLOR_MAIN_MENU="warning"
 		return
 	fi
+
+	check_hotp_code "$HOTP"
+}
+
+# Verify the HOTP code passed in $1, which update_hotp obtained from the
+# single unseal of this check cycle. The retry option below re-enters this
+# function with the same code instead of re-running the unseal: unseal-hotp.sh
+# increments the stored counter before the caller ever checks the code, so a
+# re-unseal per retry would advance the stored counter without a matching
+# dongle advance and desynchronize the pair (issue #2286).
+check_hotp_code() {
+	TRACE_FUNC
+	local hotp_exit attempt
+
+	# On a retry entry HOTP holds the "Error checking code" status string;
+	# restore the code so the loop below verifies it instead.
+	HOTP="$1"
 
 	# Try HOTP check up to 3 times.
 	# Retries handle transient USB/timing failures; a definitive code mismatch
@@ -734,7 +751,13 @@ update_hotp() {
 				2>/tmp/whiptail || recovery "GUI menu failed"
 			option=$(cat /tmp/whiptail)
 			case "$option" in
-			r) update_hotp ;;
+			r)
+				# Re-run only the code check with the code computed by
+				# the initial unseal; never re-run unseal-hotp.sh within
+				# one check cycle, or the stored counter advances without
+				# a matching dongle advance (issue #2286).
+				check_hotp_code "$1"
+				;;
 			i) INTEGRITY_GATE_REQUIRED="n" ;;
 			esac
 		else
