@@ -413,7 +413,7 @@ _check_initramfs_compat() {
 		local initramfs_relpath=$(echo "$pair" | cut -d' ' -f1)
 		local kernel_path=$(echo "$pair" | cut -d' ' -f2)
 		local _driver_sym
-		_driver_sym=$(grep "$kernel_path " "/tmp/kexec_display_kernels.txt" 2>/dev/null | head -1 | cut -d' ' -f2)
+		_driver_sym=$(grep "$kernel_path " "/tmp/kexec_display_kernels.txt" 2>/dev/null | head -1 | cut -d' ' -f2) || true
 		if [ -n "$_driver_sym" ]; then
 			# Upgrade marker from generic "[~]:drm" or "[!]" to
 			# "[OK]:graphics (<driver>)" showing the actual driver symbol.

@@ -68,6 +68,7 @@ bls_entry() {
 	case $cmd in
 		title)
 			name=$val
+			name=$(printf '%s' "$name" | tr -d '|')
 			;;
 		linux*)
 			kernel=${val#"$bootdir"}
