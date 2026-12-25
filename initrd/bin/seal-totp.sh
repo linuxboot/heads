@@ -32,7 +32,10 @@ secret="$(base32 <$TOTP_SECRET)"
 
 INFO "TPM: Reading PCR values for TOTP sealing policy"
 PCR_FILE="/tmp/secret/pcrf.bin"
-read_totp_pcr "$PCR_FILE"
+if ! read_totp_pcr "$PCR_FILE"; then
+	rm -f "$PCR_FILE" 2>/dev/null
+	DIE "Unable to read TPM PCR values; the TOTP secret was not sealed. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
+fi
 # tpmr.sh seal prompts for the owner passphrase and caches it under
 # /tmp/secret; the cache is shredded only after a failed attempt.
 

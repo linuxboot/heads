@@ -1323,7 +1323,11 @@ counter_delete)
 		exec tpm "$@"
 		;;
 	esac
-	exit 0
+	# Exit with the status of the dispatched command so TPM1 callers can
+	# react to failures, matching the TPM2 path, which already propagates
+	# it. Branches that are no-ops on TPM1 still exit zero, since a
+	# matched empty case body returns zero.
+	exit $?
 fi
 
 # TPM2 - all commands implemented as wrappers around tpm2
