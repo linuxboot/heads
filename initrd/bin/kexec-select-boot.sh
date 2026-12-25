@@ -269,10 +269,18 @@ confirm_menu_option() {
 			_final_cmdline=$(_build_final_cmdline "$params" "$add" "$CONFIG_BOOT_KERNEL_REMOVE" "$CONFIG_BOOT_KERNEL_ADD")
 			STATUS "    Final kernel cmdline: $_final_cmdline"
 
-			if [ "$edited" = "y" ]; then
-				INPUT "Boot (Y), edit again (e), back to menu (b) [Y/e/b]:" -n 1 option_confirm
+			if [ "$CONFIG_RESTRICTED_BOOT" = "y" ]; then
+				if [ "$edited" = "y" ]; then
+					INPUT "Boot (Y), back to menu (b) [Y/b]:" -n 1 option_confirm
+				else
+					INPUT "Boot (Y), make default (d), back to menu (b) [Y/d/b]:" -n 1 option_confirm
+				fi
 			else
-				INPUT "Boot (Y), make default (d), edit (e), back to menu (b) [Y/d/e/b]:" -n 1 option_confirm
+				if [ "$edited" = "y" ]; then
+					INPUT "Boot (Y), edit again (e), back to menu (b) [Y/e/b]:" -n 1 option_confirm
+				else
+					INPUT "Boot (Y), make default (d), edit (e), back to menu (b) [Y/d/e/b]:" -n 1 option_confirm
+				fi
 			fi
 			[ -z "$option_confirm" ] && option_confirm="y"
 
@@ -285,7 +293,11 @@ confirm_menu_option() {
 					fi
 					option_confirm="d"; return 0 ;;
 				b|B) option_confirm="b"; return 0 ;;
-				e|E) edit_boot_entry || true; continue ;;
+				e|E)
+					if [ "$CONFIG_RESTRICTED_BOOT" = "y" ]; then
+						continue
+					fi
+					edit_boot_entry || true; continue ;;
 				*) continue ;;
 			esac
 		done
