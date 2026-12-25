@@ -98,18 +98,30 @@ DEBUG "$DONGLE_BRAND detected via USB VID:PID"
 # create_hotp_counter() initializes the counter to 1.
 HOTP_COUNTER_SAVED=""
 HOTP_COUNTER_PREV=""
+HOTP_COUNTER_RESTORE_PENDING="n"
+restore_saved_hotp_counter() {
+	if [ "$HOTP_COUNTER_RESTORE_PENDING" = "y" ] && [ "$HOTP_COUNTER_SAVED" = "y" ]; then
+		HOTP_COUNTER_RESTORE_PENDING="n"
+		mount -o remount,rw /boot 2>/dev/null || true
+		printf '%s\n' "$HOTP_COUNTER_PREV" > /boot/kexec_hotp_counter 2>/dev/null || true
+		mount -o remount,ro /boot 2>/dev/null || true
+	fi
+}
+trap restore_saved_hotp_counter EXIT INT TERM
+hotp_initialize_guarded() {
+	# Once hotp_initialize is attempted, a failure does not prove the dongle is
+	# unchanged (set may have succeeded before check failed), so do not restore.
+	HOTP_COUNTER_RESTORE_PENDING="n"
+	hotp_initialize "$@"
+}
 if [ "$CONFIG_TPM" != "y" ] && [ -r /boot/kexec_hotp_counter ]; then
 	HOTP_COUNTER_PREV="$(cat /boot/kexec_hotp_counter)"
 	HOTP_COUNTER_SAVED="y"
+	HOTP_COUNTER_RESTORE_PENDING="y"
 fi
 create_hotp_counter || DIE "Unable to create HOTP counter"
 if ! hotp_counter_value="$(read_hotp_counter)"; then
 	# fail_unseal was already called now we just exit
-	if [ "$HOTP_COUNTER_SAVED" = "y" ]; then
-		mount -o remount,rw /boot 2>/dev/null
-		printf '%s\n' "$HOTP_COUNTER_PREV" > /boot/kexec_hotp_counter 2>/dev/null
-		mount -o remount,ro /boot 2>/dev/null
-	fi
 	exit 1
 fi
 
@@ -171,7 +183,7 @@ else
 	fi
 	#TODO: silence the output of hotp_initialize once https://github.com/Nitrokey/nitrokey-hotp-verification/issues/41 is fixed
 	STATUS "Writing HOTP secret to $DONGLE_BRAND"
-	hotp_initialize "$admin_pin" $HOTP_SECRET "$hotp_counter_value" "$DONGLE_BRAND"
+	hotp_initialize_guarded "$admin_pin" $HOTP_SECRET "$hotp_counter_value" "$DONGLE_BRAND"
 	admin_pin_status="$?"
 	if [ "$admin_pin_status" -eq 0 ]; then
 		STATUS_OK "HOTP secret written to $DONGLE_BRAND"
@@ -221,19 +233,12 @@ if [ "$admin_pin_status" -ne 0 ]; then
 		else
 			INPUT "Wrong PIN - re-enter your $DONGLE_BRAND ${prompt_message} PIN (attempt $tries/$max_attempts):" -r -s admin_pin
 		fi
-		if hotp_initialize "$admin_pin" $HOTP_SECRET "$hotp_counter_value" "$DONGLE_BRAND"; then
+		if hotp_initialize_guarded "$admin_pin" $HOTP_SECRET "$hotp_counter_value" "$DONGLE_BRAND"; then
 			break
 		fi
 		if [ "$tries" -eq "$max_attempts" ]; then
 			# don't leak key on failure
 			shred -n 10 -z -u "$HOTP_SECRET" 2>/dev/null
-			# Restore previous no-TPM counter so a failed initialization does not leave
-			# /boot at 1 while the dongle still holds its previous secret/counter.
-			if [ "$HOTP_COUNTER_SAVED" = "y" ]; then
-				mount -o remount,rw /boot 2>/dev/null
-				printf '%s\n' "$HOTP_COUNTER_PREV" > /boot/kexec_hotp_counter 2>/dev/null
-				mount -o remount,ro /boot 2>/dev/null
-			fi
 			case "$DONGLE_BRAND" in
 			"Nitrokey 3")
 				DIE "Setting HOTP secret on $DONGLE_BRAND failed after $max_attempts attempts. To reset ${prompt_message} PIN: redo Re-Ownership, or use Nitrokey App 2, or contact Nitrokey support."
