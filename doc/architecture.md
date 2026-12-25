@@ -219,7 +219,7 @@ via Options → Change Configuration Settings in `config-gui.sh`:
 |------|--------|-------------|----------|
 | **Normal** | (default) | `gui-init.sh` | Full GUI, hash verification, TPM checks, HOTP/TOTP, USB dongle, unsafe boot available |
 | **Basic** | `CONFIG_BASIC=y` | `gui-init-basic.sh` → `basic-autoboot.sh` | `/init` overrides `CONFIG_BOOTSCRIPT`. No signature checks, no dongle, no HOTP. Auto-boots first OS entry. |
-| **Restricted** | `CONFIG_RESTRICTED_BOOT=y` | `gui-init.sh` | Same as Normal but: failsafe boot disabled, recovery console blocked, unsigned USB blocked. When disabled, erases TOTP/HOTP secret in TPM and reflashes. |
+| **Restricted** | `CONFIG_RESTRICTED_BOOT=y` | `gui-init.sh` | Same as Normal but: failsafe boot disabled, recovery console blocked, unsigned media refused on both paths: the bootable-USB scan blocks unsigned USB, and the ISO-file path (`kexec-iso-init.sh`) refuses unsigned ISOs. When disabled, erases TOTP/HOTP secret in TPM and reflashes. |
 
 ### Flash write protection
 
