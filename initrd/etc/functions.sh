@@ -2196,7 +2196,7 @@ seal_tpm1_hotp_counter() {
 			readback_counter=""
 			readback_file="/tmp/hotp_counter_readback"
 			rm -f "$readback_file" 2>/dev/null
-			if tpmr.sh unseal "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$TPM_SIZE" "$readback_file" 2>/dev/null; then
+			if HEADS_NONFATAL_UNSEAL=y tpmr.sh unseal "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$TPM_SIZE" "$readback_file" 2>/dev/null; then
 				IFS= read -r readback_counter < "$readback_file"
 			fi
 			rm -f "$readback_file" 2>/dev/null
