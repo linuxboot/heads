@@ -18,9 +18,14 @@ $(board_build)/$(OUTPUT_PREFIX).tgz: \
 	rm -rf $(board_build)/pkg # cleanup in case directory exists
 	mkdir $(board_build)/pkg
 	cp $^ $(board_build)/pkg
-	# Deterministic packaged manifest: record only the delivered outputs in
-	# a fixed order, independent of build-history rows in $(HASHES).
-	cd $(board_build)/pkg && sha256sum $(OUTPUT_FILES) > $(notdir $(HASHES))
+	# Deterministic packaged manifest: copy the build manifest, then append
+	# the ROM and bootblock entries in a fixed order (matching the zip
+	# package pattern: hashes.txt carries build manifest plus delivered
+	# artifact measurements; sha256sum.txt stays limited to delivered
+	# binaries).
+	cp "$(HASHES)" "$(board_build)/pkg/$(notdir $(HASHES))"
+	sha256sum "$(board_build:$(pwd)/%=%)/$(CB_OUTPUT_FILE)" >> "$(board_build)/pkg/$(notdir $(HASHES))"
+	sha256sum "$(board_build:$(pwd)/%=%)/$(CB_BOOTBLOCK_FILE)" >> "$(board_build)/pkg/$(notdir $(HASHES))"
 	cd $(board_build)/pkg && sha256sum $(OUTPUT_FILES) > sha256sum.txt
 	# Deterministic tgz (PR #2262 pattern): member mtimes pinned to epoch 0,
 	# gzip stream header stripped of its compression timestamp (gzip -n);
