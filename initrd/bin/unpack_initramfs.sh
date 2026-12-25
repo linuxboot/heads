@@ -82,7 +82,7 @@ cpio_stream_has_dotdot() {
 				if (b=="00") namenul=1
 				if (got==need) {
 					lh=length(namehex)
-					if (namehex=="2e2e" || substr(namehex,1,6)=="2e2e2f" || (lh>=6 && substr(namehex,lh-5)=="2f2e2e") || index(namehex,"2f2e2e2f")>0) bad=1
+					if ((lh % 2 == 0) && (namehex=="2e2e" || substr(namehex,1,6)=="2e2e2f" || (lh>=6 && substr(namehex,lh-5)=="2f2e2e") || index(namehex,"2f2e2e2f")>0)) bad=1
 					if (tolower(namehex)=="545241494c4552212121") { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0; continue }
 					np=al4(110+namesize); got=0; need=np; st="NPAD"
 					if (need==0) { got=0; need=filesize+al4(filesize); st="DATA"; if (need==0) { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0 } }
