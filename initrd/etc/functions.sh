@@ -2202,11 +2202,28 @@ seal_tpm1_hotp_counter() {
 	if [ -z "${1+x}" ]; then
 		DIE "No HOTP counter value passed"
 	fi
+	# Optional second argument "nonfatal": a decrement rollback must not
+	# DIE out of the caller's shell, so it asks for a reported nonzero
+	# return instead. The create and increment paths pass no argument and
+	# keep the fatal behavior.
+	local seal_nonfatal="${2:-}"
 	hotp_counter_value="$1"
-	echo "$hotp_counter_value" > "$HOTP_COUNTER_FILE" || DIE "Unable to write hotp counter value to tmp file"
+	if ! echo "$hotp_counter_value" > "$HOTP_COUNTER_FILE"; then
+		if [ "$seal_nonfatal" = "nonfatal" ]; then
+			WARN "Unable to write HOTP counter value to tmp file; the stored counter stays one step ahead."
+			rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+			return 1
+		fi
+		DIE "Unable to write hotp counter value to tmp file"
+	fi
 	INFO "TPM: Reading PCR values for HOTP counter sealing policy"
 	read_totp_pcr "$PCR_FILE"
 	if ! tpmr.sh seal "$HOTP_COUNTER_FILE" "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$PCR_FILE" "$TPM_SIZE" ""; then
+		if [ "$seal_nonfatal" = "nonfatal" ]; then
+			WARN "Unable to write HOTP counter $hotp_counter_value to TPM1 NVRAM; the stored counter stays one step ahead. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
+			rm -f "$PCR_FILE" "$HOTP_COUNTER_FILE" 2>/dev/null
+			return 1
+		fi
 		DIE "Unable to increment HOTP counter to TPM1 NVRAM; reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
 	fi
 	rm -f "$PCR_FILE" 2>/dev/null
@@ -2355,6 +2372,57 @@ increment_hotp_counter() {
 	else
 		# TPM1.2
 		seal_tpm1_hotp_counter "$hotp_counter_value"
+	fi
+	return 0
+}
+
+# Roll the stored HOTP counter back by one, undoing a single
+# increment_hotp_counter call whose consumed code never advanced the dongle.
+# Takes the current stored counter value, mirroring increment_hotp_counter.
+# TPM2 boards store the counter in a monotonic NV counter that cannot be
+# decremented, so this fails there and the caller must handle the case.
+# Rollback failures return nonzero rather than dying: DIE would exit the
+# caller's shell and skip its look-ahead guidance.
+decrement_hotp_counter() {
+	TRACE_FUNC
+	local hotp_counter_value tmp_counter
+	if [ -z "${1+x}" ]; then
+		DIE "No HOTP counter value passed"
+	fi
+	hotp_counter_value="$((10#$1 - 1))"
+	if [ "$hotp_counter_value" -lt 0 ]; then
+		DEBUG "decrement_hotp_counter: stored counter is already zero, cannot roll back"
+		return 1
+	fi
+	if [ "$CONFIG_TPM" != "y" ]; then
+		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
+		mount -o remount,rw /boot
+		tmp_counter=$(mktemp "${HOTP_COUNTER_BOOT}.XXXXXX") || {
+			DEBUG "decrement_hotp_counter: unable to create temp file for $HOTP_COUNTER_BOOT; the stored counter stays one step ahead"
+			mount -o remount,ro /boot
+			return 1
+		}
+		if ! echo "$hotp_counter_value" > "$tmp_counter" \
+			|| ! mv -f "$tmp_counter" "$HOTP_COUNTER_BOOT"; then
+			DEBUG "decrement_hotp_counter: unable to update $HOTP_COUNTER_BOOT; the stored counter stays one step ahead"
+			rm -f "$tmp_counter" 2>/dev/null
+			mount -o remount,ro /boot
+			return 1
+		fi
+		mount -o remount,ro /boot
+	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
+		# TPM2 NV counters only move forward; they cannot roll back.
+		DEBUG "decrement_hotp_counter: TPM2 HOTP counter is monotonic, cannot roll back"
+		return 1
+	else
+		# TPM1.2
+		# nonfatal: a seal failure returns 1 with a report instead of
+		# DIEing out of the caller's shell, so the caller's look-ahead
+		# guidance runs.
+		seal_tpm1_hotp_counter "$hotp_counter_value" nonfatal || {
+			DEBUG "decrement_hotp_counter: TPM1 NVRAM seal failed; the stored counter stays one step ahead"
+			return 1
+		}
 	fi
 	return 0
 }
