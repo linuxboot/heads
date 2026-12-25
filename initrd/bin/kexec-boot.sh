@@ -42,9 +42,9 @@ printinitrd="n"
 
 	bootdir="${bootdir%%/}"
 
-	kexectype=$(echo $entry | cut -d\| -f2)
-	kexecparams=$(echo $entry | cut -d\| -f3- | tr '|' '\n')
-	kexeccmd="kexec"
+	kexectype=$(printf '%s\n' "$entry" | cut -d\| -f2)
+	kexecparams=$(printf '%s\n' "$entry" | cut -d\| -f3- | tr '|' '\n')
+	set -- kexec
 
 	DEBUG "kexec-boot: entry='$entry'"
 	DEBUG "kexec-boot: kexectype='$kexectype'"
@@ -60,12 +60,12 @@ fi
 fix_file_path() {
 	if [ "$printfiles" = "y" ]; then
 		# output file relative to local boot directory
-		echo ".$firstval"
+		printf '%s\0' ".$firstval"
 	fi
 
 	filepath="$bootdir$firstval"
 
-	if ! [ -r $filepath ]; then
+	if ! [ -r "$filepath" ]; then
 		DIE "Failed to find file $firstval"
 	fi
 }
@@ -76,7 +76,7 @@ adjust_cmd_line() {
 	DEBUG "adjust_cmd_line: original cmdline='$cmdline'"
 	# Strip the GRUB '---' separator (not a kernel param) but keep
 	# everything after it  --  those are initramfs params for the target OS.
-	cmdline=$(echo "$cmdline" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g' | xargs)
+	cmdline=$(_squeeze_spaces "$(printf '%s\n' "$cmdline" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g')")
 	DEBUG "adjust_cmd_line: after removing --- separator='$cmdline'"
 	cmdline=$(_build_final_cmdline "$cmdline" "${cmdadd:-}" "${cmdremove:-}" "$CONFIG_BOOT_KERNEL_ADD")
 	DEBUG "adjust_cmd_line: after _build_final_cmdline='$cmdline'"
@@ -85,7 +85,7 @@ adjust_cmd_line() {
 
 if [ "$CONFIG_DEBUG_OUTPUT" = "y" ];then
 	#If expecting debug output, have kexec load (-l) output debug info
-	kexeccmd="$kexeccmd -d"
+	set -- "$@" -d
 fi
 
 module_number="1"
@@ -94,29 +94,40 @@ module_number="1"
 # as memtest86+).  Used below to avoid forcing --append=$cmdadd on ELF
 # binaries that take no kernel arguments.
 kernel_had_args=""
-while read line; do
-	key=$(echo $line | cut -d\  -f1)
-	firstval=$(echo $line | cut -d\  -f2)
-	restval=$(echo $line | cut -d\  -f3-)
+while read -r line; do
+	[ -z "$line" ] && continue
+	key=${line%%[[:space:]]*}
+	if [ "$key" = "$line" ]; then
+		firstval=""
+		restval=""
+	else
+		rest_line=${line#"$key"}
+		rest_line=${rest_line#"${rest_line%%[![:space:]]*}"}
+		firstval=${rest_line%%[[:space:]]*}
+		if [ "$firstval" = "$rest_line" ]; then
+			restval=""
+		else
+			restval=${rest_line#"$firstval"}
+			restval=${restval#"${restval%%[![:space:]]*}"}
+		fi
+	fi
 	if [ "$key" = "kernel" ]; then
 		kernel_had_args="$restval"
 		fix_file_path
 		if [ "$kexectype" = "xen" ]; then
 			# always use xen with custom arguments
-			kexeccmd="$kexeccmd -l $filepath"
-			kexeccmd="$kexeccmd --command-line \"$restval no-real-mode reboot=no vga=current\""
+			set -- "$@" -l "$filepath" --command-line "$restval no-real-mode reboot=no vga=current"
 		elif [ "$kexectype" = "multiboot" ]; then
-			kexeccmd="$kexeccmd -l $filepath"
-			kexeccmd="$kexeccmd --command-line \"$restval\""
+			set -- "$@" -l "$filepath" --command-line "$restval"
 		elif [ "$kexectype" = "elf" ]; then
 			DEBUG "kexectype= $kexectype"
 			DEBUG "restval= $restval"
 			DEBUG "filepath= $filepath"
-			kexeccmd="$kexeccmd -l $filepath"
-			DEBUG "kexeccmd= $kexeccmd"
+			set -- "$@" -l "$filepath"
+			DEBUG "kexeccmd= $*"
 		else
 			DEBUG "unknown kexectype"
-			kexeccmd="$kexeccmd -l $filepath"
+			set -- "$@" -l "$filepath"
 		fi
 	fi
 	if [ "$key" = "module" ]; then
@@ -128,7 +139,7 @@ while read line; do
 			elif [ "$module_number" -eq 2 ]; then
 				if [ "$printinitrd" = "y" ]; then
 					# output the current path to initrd
-					echo $filepath
+					printf '%s\n' "$filepath"
 				fi
 				if [ -n "$override_initrd" ]; then
 					filepath="$override_initrd"
@@ -136,13 +147,13 @@ while read line; do
 			fi
 		fi
 		module_number=$((module_number + 1))
-		kexeccmd="$kexeccmd --module \"$filepath $cmdline\""
+		set -- "$@" --module "$filepath $cmdline"
 	fi
 	if [ "$key" = "initrd" ]; then
 		fix_file_path
 		if [ "$printinitrd" = "y" ]; then
 			# output the current path to initrd
-			echo $filepath
+			printf '%s\n' "$filepath"
 		fi
 		if [ -n "$override_initrd" ]; then
 			filepath="$override_initrd"
@@ -151,12 +162,12 @@ while read line; do
 		if [ -n "$firmware_initrd" ]; then
 			filepath="$firmware_initrd"
 		fi
-		kexeccmd="$kexeccmd --initrd=$filepath"
+		set -- "$@" --initrd="$filepath"
 	fi
 	if [ "$key" = "append" ]; then
 		cmdline="$firstval $restval"
 		adjust_cmd_line
-		kexeccmd="$kexeccmd --append=\"$cmdline\""
+		set -- "$@" --append="$cmdline"
 	fi
 done << EOF
 $kexecparams
@@ -168,7 +179,7 @@ if [ "$adjusted_cmd_line" = "n" ]; then
 		# standalone ELF binaries (e.g. memtest86+) take no kernel
 		# command line and adding --append with ISO params breaks kexec.
 		if [ -n "$kernel_had_args" ]; then
-			kexeccmd="$kexeccmd --append=\"$cmdadd\""
+			set -- "$@" --append="$cmdadd"
 		fi
 	else
 		DIE "Failed to add required kernel commands: $cmdadd"
@@ -191,14 +202,14 @@ if [ "$cmdline_len" -gt 2047 ]; then
 fi
 
 STATUS "Loading the new kernel"
-DEBUG "kexec command: $kexeccmd"
-DO_WITH_DEBUG eval "$kexeccmd" \
+DEBUG "kexec command: $*"
+DO_WITH_DEBUG "$@" \
 || DIE "Failed to load the new kernel${cmdline_len:+ (cmdline length: $cmdline_len bytes, kernel limit typically 2047)}"
 
 if [ "$CONFIG_DEBUG_OUTPUT" = "y" ];then
 	#Ask user if they want to continue booting without echoing back the input (-s)
 	INPUT "[DEBUG] Continue booting? [Y/n]:" -s -n 1 debug_boot_confirm
-	if [ "${debug_boot_confirm^^}" = N ]; then
+	if [ "$debug_boot_confirm" = "n" ] || [ "$debug_boot_confirm" = "N" ]; then
 		# abort
 		DIE "Boot aborted"
 	fi

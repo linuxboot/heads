@@ -15,6 +15,14 @@ set -o pipefail
 
 # These may DIE for failure, nonzero exit is correct (USB boot wasn't possible)
 enable_usb
+
+# Extend PCR4 before touching any USB content so sealed secrets cannot be unsealed by code executing from parsed media (mirrors usb-init.sh).
+if [ "$CONFIG_TPM" = "y" ]; then
+	# Extend PCR4 as soon as possible
+	INFO "TPM: Extending PCR[4] with content of string 'usb' for USB boot"
+	tpmr.sh extend -ix 4 -ic usb || { WARN "Failed to extend TPM PCR[4]"; return 1; }
+fi
+
 enable_usb_storage
 
 mkdir -p /media

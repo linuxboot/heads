@@ -6,7 +6,9 @@
 # This script implements ISO boot for Heads.  Execution order:
 #
 #   1. Signature verification  --  Check for .sig / .asc on the ISO file.
-#      Unsigned ISOs prompt the user before proceeding.
+#      Unsigned ISOs prompt the user before proceeding, unless Restricted
+#      Boot is enabled, in which case boot is refused ("Unsigned ISO boot
+#      not allowed with Restricted Boot.").
 #
 #   2. Mount ISO  --  Loopback-mount the ISO at /boot.
 #
@@ -113,6 +115,9 @@ if [ -r "$ISOSIG" ]; then
 fi
 
 if [ "$skip_unsigned_warning" != "y" ]; then
+	if [ "$CONFIG_RESTRICTED_BOOT" = "y" ]; then
+		DIE "Unsigned ISO boot not allowed with Restricted Boot."
+	fi
 	# No valid signature  --  prompt user with warning
 	WARN "No signature found for ISO"
 	if [ -x /bin/whiptail ]; then
@@ -359,7 +364,7 @@ _check_initramfs_compat() {
 			entry_kernel="${entry_field4#module }"; entry_kernel="${entry_kernel%% *}"
 			entry_initrd="${entry_field5#module }"; entry_initrd="${entry_initrd%% *}"
 		else
-			entry_kernel=$(echo "$entry" | cut -d\| -f3 | sed 's/^kernel //' | xargs)
+			entry_kernel=$(_squeeze_spaces "$(printf '%s\n' "$entry" | cut -d\| -f3 | sed 's/^kernel //')")
 			case "$entry_field4" in
 				initrd*) entry_initrd="${entry_field4#initrd }" ;;
 				module*) entry_initrd="${entry_field4#module }"; entry_initrd="${entry_initrd%% *}" ;;
@@ -408,16 +413,28 @@ _check_initramfs_compat() {
 		local initramfs_relpath=$(echo "$pair" | cut -d' ' -f1)
 		local kernel_path=$(echo "$pair" | cut -d' ' -f2)
 		local _driver_sym
-		_driver_sym=$(grep "$kernel_path " "/tmp/kexec_display_kernels.txt" 2>/dev/null | head -1 | cut -d' ' -f2)
+		_driver_sym=$(grep "$kernel_path " "/tmp/kexec_display_kernels.txt" 2>/dev/null | head -1 | cut -d' ' -f2) || true
 		if [ -n "$_driver_sym" ]; then
 			# Upgrade marker from generic "[~]:drm" or "[!]" to
 			# "[OK]:graphics (<driver>)" showing the actual driver symbol.
 			# boot_marker() sees "[OK]:*" as "working" display.
-			# initramfs_relpath is from GRUB/ISO parsing, same source
-			# as the display_driver_file -- no user input, BRE
-			# metacharacters like `.` in the path match exactly.
-			sed -i "s|^$initramfs_relpath \[~]:drm|$initramfs_relpath [OK]:graphics ($_driver_sym)|" "$display_driver_file"
-			sed -i "s|^$initramfs_relpath \[!]|$initramfs_relpath [OK]:graphics ($_driver_sym)|" "$display_driver_file"
+			# initramfs_relpath is media-derived, parsed from the
+			# same unsigned GRUB/ISO input as the rest of the scan,
+			# so it must not be interpolated into a regex;
+			# replace_literal_line_start matches byte-identical marker
+			# text only at line start (or start of string), with no
+			# regex or eval.  WHY: plain replace_literal matched anywhere,
+			# so a record whose path was a suffix of another entry's path
+			# could be upgraded by accident.
+			local _drv_txt
+			_drv_txt=$(cat "$display_driver_file")
+			_drv_txt=$(replace_literal_line_start "$_drv_txt" \
+				"$initramfs_relpath [~]:drm" \
+				"$initramfs_relpath [OK]:graphics ($_driver_sym)")
+			_drv_txt=$(replace_literal_line_start "$_drv_txt" \
+				"$initramfs_relpath [!]" \
+				"$initramfs_relpath [OK]:graphics ($_driver_sym)")
+			printf '%s\n' "$_drv_txt" > "$display_driver_file"
 		fi
 	done < "/tmp/kexec_initrd_kernel_map.txt"
 
@@ -700,7 +717,7 @@ _strip_grub_vars() {
 	local stripped="$append_val"
 	TRACE_FUNC
 	# Remove any word containing $ (unresolved GRUB variable references)
-	stripped=$(echo "$stripped" | sed 's/[^ ]*\$[^ ]*//g' | xargs)
+	stripped=$(_squeeze_spaces "$(printf '%s\n' "$stripped" | sed 's/[^ ]*\$[^ ]*//g')")
 	if [ "$stripped" != "$append_val" ]; then
 		DEBUG "Step 3: stripped GRUB vars: $append_val -> $stripped"
 	else
@@ -789,8 +806,8 @@ _usb_fs_compat_msg() {
 # If found with resolvable GRUB variables (${iso_path}, ${isofile}), the
 # resolved params become the boot ADD params and step 5 (initramfs compat)
 # is skipped entirely.  We scan the raw loopback.cfg FIRST (before calling
-# kexec-parse-boot.sh) to catch GRUB variables before the parser's eval
-# (line 100) expands them to empty.
+# kexec-parse-boot.sh) to catch GRUB variables before the parser's
+# strip_boot_entry_vars strips them from the entries it emits.
 #
 # If no GRUB vars are found, the fast-path/probing gate below lets the
 # user decide whether to run the expensive step 5 scan.
@@ -842,7 +859,7 @@ for lb_cfg in "boot/grub/loopback.cfg" "boot/grub2/loopback.cfg"; do
 						# iso-scan/filename= findiso= etc before --- are new.
 						# Handle both " --- " and leading "---" (when the variable
 						# before --- was stripped, --- becomes position 0).
-						resolved_raw=$(echo "$resolved_raw" | sed 's/ --- .*$//;s/^--- //' | xargs)
+						resolved_raw=$(_squeeze_spaces "$(printf '%s\n' "$resolved_raw" | sed 's/ --- .*$//;s/^--- //')")
 						DEBUG "Step 3: raw loopback.cfg GRUB vars: $_kernel_append -> $resolved_raw"
 						ADD="$resolved_raw"
 						ADD_SOURCE="grub"
@@ -860,10 +877,11 @@ for lb_cfg in "boot/grub/loopback.cfg" "boot/grub2/loopback.cfg"; do
 		DO_WITH_DEBUG kexec-parse-boot.sh "/boot" "/boot/$lb_cfg" >>"$option_file"
 
 		# Step C: Parser output is NOT usable for GRUB var resolution.
-		# kexec-parse-boot.sh's eval (line 100) expands ${iso_path} and
-		# $isofile to empty before we can inspect them.  The raw scan
-		# (Step A) above already caught any resolvable variables directly
-		# from the file content, before the parser could mangle them.
+		# kexec-parse-boot.sh strips unresolved GRUB variables via
+		# strip_boot_entry_vars, so ${iso_path} and $isofile are
+		# dropped before we can inspect them.  The raw scan (Step A)
+		# above already caught any resolvable variables directly
+		# from the file content, before the parser could drop them.
 		# The parser is only needed for generating boot menu entries.
 		rm -f "$option_file"
 
@@ -1015,10 +1033,78 @@ STATUS_LINE="$(_choose_status_line "$FAST_PATH" "$ADD_SOURCE")"
 paramsdir="/media/kexec_iso/$ISO_PATH"
 check_config "$paramsdir"
 
+_expand_iso_param_vars() {
+	# Single-pass scanner over the original text: emit replacements and
+	# advance past each matched token so inserted values are never rescanned
+	# (a value containing $DEV must not be re-expanded). No eval, no regex.
+	# Only complete identifiers are matched: $VAR is replaced only when the
+	# character following it is not an identifier character (or end of input).
+	local _val="$1" _dlr='$' _out="" _rest _ch _rem
+	_rest="$_val"
+	while [ -n "$_rest" ]; do
+		# braced forms: the braces delimit the complete identifier
+		case "$_rest" in
+			"${_dlr}{ISO_PATH}"*)
+				_out="${_out}${ISO_PATH}"
+				_rest=${_rest#"${_dlr}{ISO_PATH}"}
+				continue
+				;;
+			"${_dlr}{DEV_UUID}"*)
+				_out="${_out}${DEV_UUID}"
+				_rest=${_rest#"${_dlr}{DEV_UUID}"}
+				continue
+				;;
+			"${_dlr}{DEV}"*)
+				_out="${_out}${DEV}"
+				_rest=${_rest#"${_dlr}{DEV}"}
+				continue
+				;;
+		esac
+		# bare forms: replace only when followed by a non-identifier char or end
+		if [ "${_rest#"${_dlr}DEV_UUID"}" != "$_rest" ]; then
+			_rem=${_rest#"${_dlr}DEV_UUID"}
+			_ch=${_rem%"${_rem#?}"}
+			case "$_ch" in
+				''|[!A-Za-z0-9_])
+					_out="${_out}${DEV_UUID}"
+					_rest="$_rem"
+					continue
+					;;
+			esac
+		fi
+		if [ "${_rest#"${_dlr}ISO_PATH"}" != "$_rest" ]; then
+			_rem=${_rest#"${_dlr}ISO_PATH"}
+			_ch=${_rem%"${_rem#?}"}
+			case "$_ch" in
+				''|[!A-Za-z0-9_])
+					_out="${_out}${ISO_PATH}"
+					_rest="$_rem"
+					continue
+					;;
+			esac
+		fi
+		if [ "${_rest#"${_dlr}DEV"}" != "$_rest" ]; then
+			_rem=${_rest#"${_dlr}DEV"}
+			_ch=${_rem%"${_rem#?}"}
+			case "$_ch" in
+				''|[!A-Za-z0-9_])
+					_out="${_out}${DEV}"
+					_rest="$_rem"
+					continue
+					;;
+			esac
+		fi
+		_ch=${_rest%"${_rest#?}"}
+		_out="${_out}${_ch}"
+		_rest=${_rest#?}
+	done
+	printf '%s\n' "$_out"
+}
+
 ADD_FILE=/tmp/kexec/kexec_iso_add.txt
 if [ -r "$ADD_FILE" ]; then
 	NEW_ADD=$(cat "$ADD_FILE")
-	ADD=$(eval "echo \"$NEW_ADD\"")
+	ADD=$(_expand_iso_param_vars "$NEW_ADD")
 	DEBUG "Step 6: user config overrides ADD: $ADD"
 fi
 STATUS "Setting boot parameters"
@@ -1027,7 +1113,7 @@ DEBUG "Step 6: ISO kernel argument additions: $ADD"
 REMOVE_FILE=/tmp/kexec/kexec_iso_remove.txt
 if [ -r "$REMOVE_FILE" ]; then
 	NEW_REMOVE=$(cat "$REMOVE_FILE")
-	REMOVE=$(eval "echo \"$NEW_REMOVE\"")
+	REMOVE=$(_expand_iso_param_vars "$NEW_REMOVE")
 fi
 DEBUG "Step 6: ISO kernel argument suppressions: $REMOVE"
 STATUS_OK "Boot parameters set"

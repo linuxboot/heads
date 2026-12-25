@@ -24,6 +24,7 @@ Setting any of these at build time sets the default setting.
 | CONFIG_BASIC_NO_AUTOMATIC_DEFAULT | In Basic mode: By default, Basic mode detects the default boot option during boot, so it does not need to be updated when the OS boot options change.  Enabling this setting uses a manually-specified boot option instead. |
 | CONFIG_BASIC_USB_AUTOBOOT | In Basic mode: Causes Heads to boot to a bootable USB flash drive by default if inserted.  Allows headless systems to perform OS recovery using appropriate bootable images designed for network recovery. |
 | CONFIG_IGNORE_MISSING_BOOT_DEV | Causes Heads to ignore missing boot devices. The user will not see respective errors and reports. The user can verify the firmware (TOTP/HOTP) and boot from USB. |
+| CONFIG_RESTRICTED_BOOT | 'Restricted' mode - runtime toggle, set via Options, Change Configuration Settings, then L (disable Basic mode first; save config and reboot).  When enabled, unsigned ISO boot is refused. |
 
 :point_right: TODO: document these:
 
@@ -32,7 +33,6 @@ CONFIG_BOOT_DEV
 CONFIG_DEBUG_OUTPUT
 CONFIG_ENABLE_FUNCTION_TRACING_OUTPUT
 CONFIG_FINALIZE_PLATFORM_LOCKING
-CONFIG_RESTRICTED_BOOT
 CONFIG_ROOT_CHECK_AT_BOOT
 CONFIG_ROOT_DEV
 CONFIG_ROOT_DIRLIST

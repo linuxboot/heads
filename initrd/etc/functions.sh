@@ -1176,6 +1176,21 @@ pause_recovery() {
 combine_configs() {
 	TRACE_FUNC
 	cat /etc/config* >/tmp/config
+	# Dynamic TPM detection overrides merged config when no TPM device is present.
+	# This also covers later re-combines (e.g. set_user_config) that re-source /tmp/config.
+	if [ ! -e /dev/tpm0 ]; then
+		local declared_tpm
+		# Read the effective merged value with shell assignment semantics.
+		declared_tpm=$( ( . /tmp/config >/dev/null 2>&1; printf '%s' "${CONFIG_TPM-}" ) )
+		if [ "$declared_tpm" = "y" ]; then
+			WARN "No TPM device (/dev/tpm0) found, but board declares CONFIG_TPM=y; keeping CONFIG_TPM enabled so TPM/TOTP errors remain visible"
+		else
+			DEBUG "No TPM device (/dev/tpm0) found; disabling CONFIG_TPM and CONFIG_TPM2_TOOLS for no-TPM board"
+			sed -i '/^export CONFIG_TPM=/d;/^CONFIG_TPM=/d;/^export CONFIG_TPM2_TOOLS=/d;/^CONFIG_TPM2_TOOLS=/d' /tmp/config 2>/dev/null || true
+			echo 'export CONFIG_TPM="n"' >>/tmp/config
+			echo 'export CONFIG_TPM2_TOOLS="n"' >>/tmp/config
+		fi
+	fi
 }
 
 replace_config() {
@@ -1646,6 +1661,10 @@ confirm_totp() {
 
 reseal_tpm_disk_decryption_key() {
 	TRACE_FUNC
+	if [ "$CONFIG_TPM" != "y" ]; then
+		DEBUG "Skipping TPM disk key reseal: TPM is disabled"
+		return 0
+	fi
 	local GPG_KEY_COUNT
 	if tpm_reset_required; then
 		WARN "Cannot reseal TPM disk decryption key while TPM state is marked invalid. Reset the TPM first (Options -> TPM/TOTP/HOTP Options -> Reset the TPM)."
@@ -1683,6 +1702,15 @@ reseal_tpm_disk_decryption_key() {
 	fi
 
 	if [ -s /boot/kexec_key_devices.txt ] || [ -s /boot/kexec_key_lvm.txt ]; then
+		# The integrity gate skips signature validation only when /boot is
+		# missing in ignore mode; the caller-side guards verified whatever
+		# view they had, not the volume this helper mounts and signs. When
+		# the gate skipped validation, verify the mounted volume before any
+		# reseal write so the signed view is the verified one. Gate-validated
+		# paths and reset flows are unchanged.
+		if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+			return 1
+		fi
 		STATUS "Validating TPM rollback counter before resealing"
 		preflight_rollback_counter_before_reseal
 		STATUS_OK "TPM rollback counter validated"
@@ -2136,28 +2164,33 @@ preflight_rollback_counter_before_reseal() {
 	fi
 }
 
-# Read PCR 0-3, calcfuturepcr 4, and read pcr 7
+# Read PCR 0-3, calcfuturepcr 4, and read pcr 7.
+# Fail as soon as any tpmr.sh call fails: the exit status must reflect
+# every intermediate command, not only the final pcrread, so callers
+# never mistake a partial PCR file for a complete one. The success path
+# is unchanged: same commands, same PCR file bytes.
 read_totp_pcr() {
 	local PCR_FILE
 	PCR_FILE=${1:-"/tmp/secret/pcrf.bin"}
 	DEBUG "Sealing to TPM with actual state of PCR0-3"
-	tpmr.sh pcrread 0 "$PCR_FILE"
-	tpmr.sh pcrread -a 1 "$PCR_FILE"
-	tpmr.sh pcrread -a 2 "$PCR_FILE"
-	tpmr.sh pcrread -a 3 "$PCR_FILE"
+	tpmr.sh pcrread 0 "$PCR_FILE" || return $?
+	tpmr.sh pcrread -a 1 "$PCR_FILE" || return $?
+	tpmr.sh pcrread -a 2 "$PCR_FILE" || return $?
+	tpmr.sh pcrread -a 3 "$PCR_FILE" || return $?
 	DEBUG "Sealing to TPM with boot state of PCR4 (Going to recovery shell extends PCR4)"
 	# pcr 4 is expected to either:
 	#  zero on bare coreboot+linuxboot on x86 (before any boot path extend)
 	#  already extended on ppc64 per BOOTKERNEL (skiboot) which boots heads.
 	# Read from event log to catch both cases, even when called from recovery shell.
-	tpmr.sh calcfuturepcr 4 >>"$PCR_FILE"
+	tpmr.sh calcfuturepcr 4 >>"$PCR_FILE" || return $?
 	# pcr 5 (kernel modules loaded) is not measured at sealing/unsealing of totp
 	DEBUG "Sealing to TPM neglecting PCR5 involvement (Dynamically loaded kernel modules are not firmware integrity attestation related)"
 	# pcr 6 (drive LUKS header) is not measured at sealing/unsealing of totp
 	DEBUG "Sealing to TPM without PCR6 involvement (LUKS header consistency is not firmware integrity attestation related)"
 	# pcr 7 is containing measurements of user injected stuff in cbfs
 	DEBUG "Sealing to TPM with actual state of PCR7 (User injected stuff in cbfs)"
-	tpmr.sh pcrread -a 7 "$PCR_FILE"
+	tpmr.sh pcrread -a 7 "$PCR_FILE" || return $?
+	return 0
 }
 
 # create or reseal incremented HOTP counter to TPM1.2 boards
@@ -2174,15 +2207,73 @@ seal_tpm1_hotp_counter() {
 	if [ -z "${1+x}" ]; then
 		DIE "No HOTP counter value passed"
 	fi
+	# Optional second argument "nonfatal": a decrement rollback must not
+	# DIE out of the caller's shell, so it asks for a reported nonzero
+	# return instead. The create and increment paths pass no argument and
+	# keep the fatal behavior.
+	local seal_nonfatal="${2:-}"
 	hotp_counter_value="$1"
-	echo "$hotp_counter_value" > "$HOTP_COUNTER_FILE" || DIE "Unable to write hotp counter value to tmp file"
+	if ! echo "$hotp_counter_value" > "$HOTP_COUNTER_FILE"; then
+		if [ "$seal_nonfatal" = "nonfatal" ]; then
+			WARN "Unable to write HOTP counter value to tmp file; the stored counter stays one step ahead."
+			rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+			return 1
+		fi
+		DIE "Unable to write hotp counter value to tmp file"
+	fi
 	INFO "TPM: Reading PCR values for HOTP counter sealing policy"
-	read_totp_pcr "$PCR_FILE"
+	if ! read_totp_pcr "$PCR_FILE"; then
+		rm -f "$PCR_FILE" 2>/dev/null
+		DIE "Unable to read TPM PCR values for the HOTP counter; it was not sealed to TPM1 NVRAM. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
+	fi
 	if ! tpmr.sh seal "$HOTP_COUNTER_FILE" "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$PCR_FILE" "$TPM_SIZE" ""; then
+		if [ "$seal_nonfatal" = "nonfatal" ]; then
+			WARN "Unable to write HOTP counter $hotp_counter_value to TPM1 NVRAM; the stored counter stays one step ahead. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
+			rm -f "$PCR_FILE" "$HOTP_COUNTER_FILE" 2>/dev/null
+			return 1
+		fi
 		DIE "Unable to increment HOTP counter to TPM1 NVRAM; reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
 	fi
 	rm -f "$PCR_FILE" 2>/dev/null
 	rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+	return 0
+}
+
+# Preflight: refuse TPM2 HOTP reseal when the fixed HOTP index belongs to
+# rollback protection or cannot be inspected. Read-only; does not delete.
+# Dies on refusal so callers cannot reseal TOTP before this is resolved.
+check_hotp_counter_index_safe_for_reseal() {
+	TRACE_FUNC
+	[ "$CONFIG_TPM" = "y" ] || return 0
+	[ "$CONFIG_TPM2_TOOLS" = "y" ] || return 0
+	[ -x /bin/hotp_verification ] || return 0
+
+	local TPM2_HOTP_COUNTER_ID existing_attrs nvread_err
+	TPM2_HOTP_COUNTER_ID=11fe23d
+	nvread_err="/tmp/nvreadpublic_err"
+
+	if existing_attrs="$(tpm2 nvreadpublic "0x$TPM2_HOTP_COUNTER_ID" 2>"$nvread_err")"; then
+		existing_attrs="$(echo "$existing_attrs" | tr '[:upper:]' '[:lower:]')"
+		if [ -z "$existing_attrs" ]; then
+			DEBUG "nvreadpublic exited 0 with no attributes for TPM index 0x$TPM2_HOTP_COUNTER_ID; refusing reseal"
+			rm -f "$nvread_err" 2>/dev/null
+			DIE "Unable to inspect the attributes of TPM index 0x$TPM2_HOTP_COUNTER_ID (nvreadpublic returned no data); refusing TOTP/HOTP reseal before the existing counter is replaced. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+		fi
+		if [ -n "$existing_attrs" ] &&
+			echo "$existing_attrs" | grep -q "authwrite" &&
+			! echo "$existing_attrs" | grep -q "policywrite"; then
+			DEBUG "TPM index 0x$TPM2_HOTP_COUNTER_ID carries rollback counter attributes; refusing reseal"
+			rm -f "$nvread_err" 2>/dev/null
+			DIE "TPM index 0x$TPM2_HOTP_COUNTER_ID is used by the rollback counter; refusing to replace it. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and generate a new TOTP/HOTP secret."
+		fi
+	elif grep -q "the handle is not correct for the use" "$nvread_err" 2>/dev/null; then
+		DEBUG "No existing counter at TPM index 0x$TPM2_HOTP_COUNTER_ID; safe to proceed with reseal"
+	else
+		DEBUG "Unable to inspect TPM index 0x$TPM2_HOTP_COUNTER_ID attributes; refusing reseal. nvreadpublic stderr: $(cat "$nvread_err" 2>/dev/null)"
+		rm -f "$nvread_err" 2>/dev/null
+		DIE "Unable to inspect the attributes of TPM index 0x$TPM2_HOTP_COUNTER_ID; refusing TOTP/HOTP reseal before the existing counter is replaced. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+	fi
+	rm -f "$nvread_err" 2>/dev/null
 	return 0
 }
 
@@ -2199,10 +2290,25 @@ create_hotp_counter() {
 		mount -o remount,ro /boot
 	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
 		local LABEL rc hotp_created_counter_id TPM2_HOTP_COUNTER_ID PCR_FILE
+		local PCR_FILE_EXPECTED_SIZE
+		# Six sha256 PCR digests (PCRs 0, 1, 2, 3, 4 and 7), 32 bytes each.
+		PCR_FILE_EXPECTED_SIZE=192
 		TPM2_HOTP_COUNTER_ID=11fe23d
 		LABEL="hotp_counter"
 		PCR_FILE="/tmp/secret/pcrf.bin"
-		read_totp_pcr "$PCR_FILE"
+		# The previous counter allocator could assign the fixed HOTP index
+		# to a rollback counter. Refuse before collecting PCR values or
+		# deleting anything. gui-init.sh also preflights this before
+		# seal-totp.sh so TOTP is not resealed when HOTP will be refused.
+		check_hotp_counter_index_safe_for_reseal
+		# Remove the existing counter only after the PCR values that seal
+		# its replacement have been collected completely.
+		if ! read_totp_pcr "$PCR_FILE" ||
+			[ "$(wc -c <"$PCR_FILE" 2>/dev/null || echo 0)" -ne "$PCR_FILE_EXPECTED_SIZE" ]; then
+			DEBUG "PCR collection incomplete; not removing the existing counter at index $TPM2_HOTP_COUNTER_ID"
+			rm -f "$PCR_FILE" 2>/dev/null
+			DIE "Unable to collect complete TPM PCR values for the HOTP counter; the existing counter was not removed. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+		fi
 		DEBUG "Invoking tpmr.sh counter_delete with label $LABEL"
 		# make sure the counter does not exist yet. if so delete it. errors are ignored.
 		tpmr.sh counter_delete -pwdc '' -la "$LABEL" -ix "$TPM2_HOTP_COUNTER_ID"
@@ -2249,7 +2355,7 @@ read_hotp_counter() {
 	TRACE_FUNC
 	local hotp_counter_value HOTP_COUNTER_FILE
 	HOTP_COUNTER_FILE="/tmp/hotp_counter_value"
-  rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+	rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
 	if [ "$CONFIG_TPM" != "y" ]; then
 		local HOTP_COUNTER_BOOT
 		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
@@ -2262,8 +2368,13 @@ read_hotp_counter() {
 	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
 		local TPM2_HOTP_COUNTER_ID
 		TPM2_HOTP_COUNTER_ID=11fe23d
-		tpmr.sh counter_read -ix "$TPM2_HOTP_COUNTER_ID" >"$HOTP_COUNTER_FILE" 2> >(SINK_LOG "tpmr.sh counter_read stderr") ||
+		# Fail before reading the temp file when the TPM command fails, so a
+		# failed read cannot be mistaken for a valid counter value.
+		if ! tpmr.sh counter_read -ix "$TPM2_HOTP_COUNTER_ID" >"$HOTP_COUNTER_FILE" 2> >(SINK_LOG "tpmr.sh counter_read stderr"); then
 			DEBUG "Counter read failed for index $TPM2_HOTP_COUNTER_ID"
+			rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+			fail_unseal "Unable to read HOTP counter from TPM" || return 1
+		fi
 		hotp_counter_value="$(cut -d ':' -f2 < "$HOTP_COUNTER_FILE" | tr -d ' \n')"
 		if [[ "$hotp_counter_value" =~ ^[0-9a-fA-F]+$ ]]; then
 			# else we will fail below, when checking for decimal value
@@ -2275,8 +2386,13 @@ read_hotp_counter() {
 		local TPM_SIZE TPM1_NVRAM_SPACE
 		TPM_SIZE=312
 		TPM1_NVRAM_SPACE=505a
-		tpmr.sh unseal "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$TPM_SIZE" "$HOTP_COUNTER_FILE" ||
+		# Fail before reading the temp file when the TPM command fails, so a
+		# failed unseal cannot pick up a stale counter value.
+		if ! tpmr.sh unseal "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$TPM_SIZE" "$HOTP_COUNTER_FILE"; then
 			DEBUG "Unable to unseal HOTP counter"
+			rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+			fail_unseal "Unable to read HOTP counter from TPM" || return 1
+		fi
 		IFS= read -r hotp_counter_value < "$HOTP_COUNTER_FILE"
 		rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
 	fi
@@ -2308,7 +2424,10 @@ increment_hotp_counter() {
 		local TPM2_HOTP_COUNTER_ID PCR_FILE
 		TPM2_HOTP_COUNTER_ID=11fe23d
 		PCR_FILE="/tmp/secret/pcrf.bin"
-		read_totp_pcr "$PCR_FILE"
+		if ! read_totp_pcr "$PCR_FILE"; then
+			rm -f "$PCR_FILE" 2>/dev/null
+			DIE "Unable to read TPM PCR values for the HOTP counter; it was not incremented. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+		fi
 		DEBUG "increment_tpm_counter: TPM2 incrementing HOTP counter $TPM2_HOTP_COUNTER_ID"
 		if ! (
 			set -o pipefail
@@ -2327,6 +2446,57 @@ increment_hotp_counter() {
 	else
 		# TPM1.2
 		seal_tpm1_hotp_counter "$hotp_counter_value"
+	fi
+	return 0
+}
+
+# Roll the stored HOTP counter back by one, undoing a single
+# increment_hotp_counter call whose consumed code never advanced the dongle.
+# Takes the current stored counter value, mirroring increment_hotp_counter.
+# TPM2 boards store the counter in a monotonic NV counter that cannot be
+# decremented, so this fails there and the caller must handle the case.
+# Rollback failures return nonzero rather than dying: DIE would exit the
+# caller's shell and skip its look-ahead guidance.
+decrement_hotp_counter() {
+	TRACE_FUNC
+	local hotp_counter_value tmp_counter
+	if [ -z "${1+x}" ]; then
+		DIE "No HOTP counter value passed"
+	fi
+	hotp_counter_value="$((10#$1 - 1))"
+	if [ "$hotp_counter_value" -lt 0 ]; then
+		DEBUG "decrement_hotp_counter: stored counter is already zero, cannot roll back"
+		return 1
+	fi
+	if [ "$CONFIG_TPM" != "y" ]; then
+		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
+		mount -o remount,rw /boot
+		tmp_counter=$(mktemp "${HOTP_COUNTER_BOOT}.XXXXXX") || {
+			DEBUG "decrement_hotp_counter: unable to create temp file for $HOTP_COUNTER_BOOT; the stored counter stays one step ahead"
+			mount -o remount,ro /boot
+			return 1
+		}
+		if ! echo "$hotp_counter_value" > "$tmp_counter" \
+			|| ! mv -f "$tmp_counter" "$HOTP_COUNTER_BOOT"; then
+			DEBUG "decrement_hotp_counter: unable to update $HOTP_COUNTER_BOOT; the stored counter stays one step ahead"
+			rm -f "$tmp_counter" 2>/dev/null
+			mount -o remount,ro /boot
+			return 1
+		fi
+		mount -o remount,ro /boot
+	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
+		# TPM2 NV counters only move forward; they cannot roll back.
+		DEBUG "decrement_hotp_counter: TPM2 HOTP counter is monotonic, cannot roll back"
+		return 1
+	else
+		# TPM1.2
+		# nonfatal: a seal failure returns 1 with a report instead of
+		# DIEing out of the caller's shell, so the caller's look-ahead
+		# guidance runs.
+		seal_tpm1_hotp_counter "$hotp_counter_value" nonfatal || {
+			DEBUG "decrement_hotp_counter: TPM1 NVRAM seal failed; the stored counter stays one step ahead"
+			return 1
+		}
 	fi
 	return 0
 }
@@ -2525,9 +2695,12 @@ secret_from_rom_hash() {
 
 	INFO "TPM not detected; measuring ROM directly"
 
-	# Read the ROM if we haven't read it yet
+	# Read the ROM if we haven't read it yet. FLASH_READ_NO_RECOVERY makes
+	# flash.sh return nonzero instead of opening the recovery shell; the
+	# touched-but-empty file is removed so a retry re-reads it.
 	if [ ! -f "${ROM_IMAGE}" ]; then
-		flash.sh -r "${ROM_IMAGE}" >/dev/null 2>&1 || return 1
+		FLASH_READ_NO_RECOVERY=1 flash.sh -r "${ROM_IMAGE}" >/dev/null 2>&1 \
+			|| { rm -f "${ROM_IMAGE}"; return 1; }
 	fi
 
 	sha256sum "${ROM_IMAGE}" | cut -f1 -d ' ' | fromhex_plain
@@ -2933,6 +3106,65 @@ detect_boot_device() {
 	WARN "Unable to locate /boot files on any mounted disk"
 	DEBUG "detect_boot_device: failed to find a bootable device"
 	return 1
+}
+
+# Collapse runs of whitespace to a single space and trim leading/trailing
+# spaces without interpreting quotes or backslashes (unlike xargs, which
+# strips quotes and fails on unmatched apostrophes).
+_squeeze_spaces() {
+	printf '%s' "$1" | tr '\t\n' '  ' | tr -s ' ' | sed -e 's/^ //' -e 's/ $//'
+	printf '\n'
+}
+
+# replace_literal HAYSTACK NEEDLE REPLACEMENT
+#   Print HAYSTACK to stdout with every literal occurrence of NEEDLE replaced
+#   by REPLACEMENT.  Matching is byte-identical: no regex, no glob, no eval,
+#   so NEEDLE and REPLACEMENT are always inert text.  An empty NEEDLE is a
+#   no-op (returns HAYSTACK unchanged); that guard is what lets the case/loop
+#   below terminate, since a zero-length match would otherwise loop forever.
+#   The loop exists because ${var%%pat} and ${var#pat} can each split off only
+#   the FIRST match of a fixed string per expansion; each pass therefore
+#   removes one occurrence and re-runs until none remain.  Only parameter
+#   expansion is used, never regex or eval, so untrusted text in any argument
+#   stays inert.
+replace_literal() {
+	local _rl_str="$1" _rl_needle="$2" _rl_repl="$3" _rl_out="" _rl_prefix
+	[ -z "$_rl_needle" ] && { printf '%s\n' "$_rl_str"; return 0; }
+	while :; do
+		case "$_rl_str" in
+			*"$_rl_needle"*)
+				_rl_prefix=${_rl_str%%"$_rl_needle"*}
+				_rl_out="${_rl_out}${_rl_prefix}${_rl_repl}"
+				_rl_str=${_rl_str#*"$_rl_needle"}
+				;;
+			*)
+				printf '%s\n' "${_rl_out}${_rl_str}"
+				return 0
+				;;
+		esac
+	done
+}
+
+# replace_literal_line_start HAYSTACK NEEDLE REPLACEMENT
+#   Like replace_literal, but only replaces NEEDLE when it appears at the
+#   start of HAYSTACK or immediately after a newline.  Literal match, no
+#   regex, no eval.  Used for line-anchored marker upgrades.
+replace_literal_line_start() {
+	local _rl_str="$1" _rl_needle="$2" _rl_repl="$3" _rl_nl _rl_work _rl_out
+	[ -z "$_rl_needle" ] && { printf '%s\n' "$_rl_str"; return 0; }
+	_rl_nl=$'\n'
+	_rl_work="${_rl_nl}${_rl_str}"
+	_rl_out=$(replace_literal "$_rl_work" "${_rl_nl}${_rl_needle}" "${_rl_nl}${_rl_repl}")
+	printf '%s\n' "${_rl_out#"${_rl_nl}"}"
+}
+
+# Print a parsed boot entry with unresolved GRUB variable references
+# (${name} or $name) removed and whitespace squeezed.  Boot configs on USB
+# media and ISOs are untrusted, so the entry must never be passed to eval:
+# "$(...)" or backticks in a menu title or kernel line would run as root.
+strip_boot_entry_vars() {
+	_squeeze_spaces "$(printf '%s\n' "$1" |
+		sed -e 's/\$[{][A-Za-z_][A-Za-z0-9_]*[}]//g' -e 's/\$[A-Za-z_][A-Za-z0-9_]*//g')"
 }
 
 scan_boot_options() {
@@ -3855,45 +4087,51 @@ _build_final_cmdline() {
 	DEBUG "_build_final_cmdline: iso_params='$_iso_params'"
 
 	# Clean ADD: strip GRUB --- separator
-	_clean_add=$(echo "$_param_add" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g' | xargs)
+	_clean_add=$(_squeeze_spaces "$(printf '%s\n' "$_param_add" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g')")
 
 	# Apply REMOVE to ADD, ISO params, and Board ADD
 	for _remove_word in $_param_remove; do
 		_clean_add=" $_clean_add "
-		_clean_add="${_clean_add// $_remove_word / }"
+		_clean_add=$(replace_literal "$_clean_add" " $_remove_word " " ")
 		_iso_params=" $_iso_params "
-		_iso_params="${_iso_params// $_remove_word / }"
+		_iso_params=$(replace_literal "$_iso_params" " $_remove_word " " ")
 		_board_add=" $_board_add "
-		_board_add="${_board_add// $_remove_word / }"
+		_board_add=$(replace_literal "$_board_add" " $_remove_word " " ")
 	done
-	_clean_add=$(echo "${_clean_add# }" | xargs)
-	_iso_params=$(echo "${_iso_params# }" | xargs)
-	_board_add=$(echo "${_board_add# }" | xargs)
+	_clean_add=$(_squeeze_spaces "$_clean_add")
+	_iso_params=$(_squeeze_spaces "$_iso_params")
+	_board_add=$(_squeeze_spaces "$_board_add")
 	DEBUG "_build_final_cmdline: after remove on ADD='$_clean_add'"
 	DEBUG "_build_final_cmdline: after remove on iso='$_iso_params'"
 
 	# Combine: Heads ADD (prepended) + ISO originals
 	_combined="$_clean_add $_iso_params"
-	_combined=$(echo "$_combined" | xargs)
+	_combined=$(_squeeze_spaces "$_combined")
 	DEBUG "_build_final_cmdline: combined='$_combined'"
 
 	# Enforce ISO-finding keys: for each known key that Heads injects,
-	# replace all occurrences in _combined with the Heads value, then
-	# deduplicate (remove every occurrence, re-append once).
+	# deduplicate (remove every occurrence, then re-append the Heads value
+	# literally once without passing untrusted ISO paths into sed).
 	# Keys not in the injected list are left untouched.
 	for _iso_key in iso-scan/filename findiso img_dev img_loop iso live-media; do
-		_heads_value=$(echo "$_clean_add" | grep -oE "(^| )$_iso_key=[^ ]*" | head -1 | sed 's/^ //')
+		_heads_value=$(printf '%s\n' "$_clean_add" | grep -oE "(^| )$_iso_key=[^ ]*" | head -1 | sed 's/^ //') || true
 		if [ -n "$_heads_value" ]; then
 			DEBUG "_build_final_cmdline: enforcing $_iso_key -> '$_heads_value'"
-			_combined=$(echo "$_combined" | sed "s| $_iso_key=[^ ]*| $_heads_value|g")
-			_combined=$(echo "$_combined" | sed "s|^$_iso_key=[^ ]*|$_heads_value|")
 			_dedup_guard=0
-			while echo "$_combined" | grep -q " $_iso_key="; do
-				_combined=$(echo "$_combined" | sed "s| $_iso_key=[^ ]*||")
+			# Remove every " $_iso_key=<value>" occurrence from _combined.  The loop
+			# repeats because each sed pass deletes only one match; the 100-iteration
+			# guard is a backstop in case a future key ever gains sed metacharacters
+			# (the fixed key list has none today, so it terminates on its own).  After
+			# the loop and the line-anchored removal, the Heads value is re-appended
+			# literally ("_combined=$_combined $_heads_value") rather than interpolated
+			# into a sed replacement, so an ISO file name in $_heads_value carrying |,
+			# &, or sed control bytes can never be interpreted.
+			while printf '%s\n' "$_combined" | grep -q " $_iso_key="; do
+				_combined=$(printf '%s\n' "$_combined" | sed "s| $_iso_key=[^ ]*||")
 				_dedup_guard=$((_dedup_guard + 1))
 				[ "$_dedup_guard" -gt 100 ] && break
 			done
-			_combined=$(echo "$_combined" | sed "s|^$_iso_key=[^ ]*||")
+			_combined=$(printf '%s\n' "$_combined" | sed "s|^$_iso_key=[^ ]*||")
 			_combined="$_combined $_heads_value"
 			DEBUG "_build_final_cmdline: after enforce $_iso_key='$_combined'"
 		fi
@@ -3907,9 +4145,9 @@ _build_final_cmdline() {
 			*) _combined="$_combined $_add_word" ;;
 		esac
 	done
-	_combined=$(echo "$_combined" | xargs)
+	_combined=$(_squeeze_spaces "$_combined")
 	DEBUG "_build_final_cmdline: final='$_combined'"
-	echo "$_combined"
+	printf '%s\n' "$_combined"
 }
 
 # Show current MAC address
