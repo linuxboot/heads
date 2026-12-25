@@ -40,6 +40,9 @@
  	file_header->device = makedev(major, minor);
  
 -	if (archive_handle->filter(archive_handle) == EXIT_SUCCESS) {
++	if (S_ISLNK(file_header->mode)) {
++		file_header->name[0] = '\0';
++	}
 +	if (file_header->name[0] != '\0'
 +	 && archive_handle->filter(archive_handle) == EXIT_SUCCESS) {
  		archive_handle->action_data(archive_handle);
