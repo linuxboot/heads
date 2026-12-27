@@ -1,5 +1,5 @@
 --- a/archival/libarchive/Kbuild.src	2021-01-01 05:52:27.000000000 -0500
-+++ b/archival/libarchive/Kbuild.src	2026-12-27 16:31:50.215279632 -0500
++++ b/archival/libarchive/Kbuild.src	2026-12-27 16:35:54.148558187 -0500
 @@ -46,7 +46,7 @@
  lib-$(CONFIG_DPKG_DEB)                  += $(DPKG_FILES)
  
@@ -10,7 +10,7 @@
  lib-$(CONFIG_FEATURE_TAR_TO_COMMAND)    += data_extract_to_command.o
  lib-$(CONFIG_LZOP)                      += lzo1x_1.o lzo1x_1o.o lzo1x_d.o
 --- a/archival/libarchive/get_header_cpio.c	2021-09-29 18:04:47.000000000 -0400
-+++ b/archival/libarchive/get_header_cpio.c	2026-12-27 16:31:45.395017543 -0500
++++ b/archival/libarchive/get_header_cpio.c	2026-12-27 16:35:52.632475609 -0500
 @@ -67,14 +67,15 @@
  	file_header->name = xzalloc(namesize + 1);
  	/* Read in filename */
@@ -35,17 +35,20 @@
  	}
  	archive_handle->offset += namesize;
  
-@@ -119,7 +120,8 @@
+@@ -119,7 +120,11 @@
  	}
  	file_header->device = makedev(major, minor);
  
 -	if (archive_handle->filter(archive_handle) == EXIT_SUCCESS) {
++	if (S_ISLNK(file_header->mode)) {
++		file_header->name[0] = '\0';
++	}
 +	if (file_header->name[0] != '\0'
 +	 && archive_handle->filter(archive_handle) == EXIT_SUCCESS) {
  		archive_handle->action_data(archive_handle);
  //TODO: run "echo /etc/hosts | cpio -pv /tmp" twice. On 2nd run:
  //cpio: etc/hosts not created: newer or same age file exists
-@@ -149,6 +151,11 @@
+@@ -149,6 +154,11 @@
  
  		archive_handle->cpio__hardlinks_to_create = make_me->next;
  
