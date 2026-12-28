@@ -10,6 +10,7 @@ export BG_COLOR_MAIN_MENU="normal"
 . /etc/gpg_functions.sh
 . /etc/luks-functions.sh
 . /tmp/config
+RESEAL_SIGNATURE_REFUSED="n"
 
 # Detect the terminal this gui-init session is running on.  The user
 # interacting with gui-init (via whiptail) is the source of truth for the
@@ -224,9 +225,11 @@ gate_reseal_with_integrity_report() {
 verify_boot_signature_for_reseal() {
 	TRACE_FUNC
 	if detached_kexec_signature_valid /boot; then
+		RESEAL_SIGNATURE_REFUSED="n"
 		return 0
 	fi
 	WARN "Detached signature verification failed; refusing reseal action"
+	RESEAL_SIGNATURE_REFUSED="y"
 	whiptail_error --title 'ERROR: Signature Verification Failed' \
 		--msgbox "Cannot proceed with sealing new secrets because /boot/kexec.sig could not be verified with your current keyring.\n\nTreat /boot as untrusted and recover ownership first." 0 80
 	return 1
@@ -271,6 +274,11 @@ generate_totp_hotp() {
 prompt_missing_gpg_key_action() {
 	TRACE_FUNC
 	local retry_label retry_msg
+	# Signature refusal is not a missing signing key: the signature error was
+	# already reported by verify_boot_signature_for_reseal. Do not prompt.
+	if [ "${RESEAL_SIGNATURE_REFUSED:-n}" = "y" ]; then
+		return 1
+	fi
 	# we don't want to prompt the user for a missing gpg key if there is no /boot device
 	# and the config tells us to ignore these errors.
 	if [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ] && ! mount_boot; then
@@ -396,7 +404,7 @@ EOF
 							# reseal_tpm_disk_decryption_key: it verifies the /boot volume it
 							# mounts, so a gate-skipped reseal is refused there without
 							# aborting this chain.
-							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action || [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ]
+							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action || { [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ] && [ "${RESEAL_SIGNATURE_REFUSED:-n}" != "y" ]; }
 						fi
 					fi
 				fi

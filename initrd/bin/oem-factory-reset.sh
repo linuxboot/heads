@@ -93,8 +93,11 @@ handle_mode() {
 		TPM_PASS=$ADMIN_PIN
 		# User doesn't know this passphrase, really badger them to record it
 		MAKE_USER_RECORD_PASSPHRASES=y
-		# Re-Ownership mode uses random PINs; keep default OEM Key identity so
-		# the questionnaire can replace it with real user identity.
+		# Re-Ownership mode uses random PINs; use a distinct identity (no
+		# "OEM Key" substring) so seal-hotpkey.sh never auto-tries the default
+		# admin PIN (which would consume a retry). The questionnaire can still
+		# replace this with a real user identity.
+		GPG_USER_NAME="OEM Re-Ownership"
 
 		title_text="User Re-Ownership Mode"
 		;;
