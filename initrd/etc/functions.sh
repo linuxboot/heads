@@ -2947,29 +2947,19 @@ _squeeze_spaces() {
 #   Print HAYSTACK to stdout with every literal occurrence of NEEDLE replaced
 #   by REPLACEMENT.  Matching is byte-identical: no regex, no glob, no eval,
 #   so NEEDLE and REPLACEMENT are always inert text.  An empty NEEDLE is a
-#   no-op (returns HAYSTACK unchanged); that guard is what lets the case/loop
-#   below terminate, since a zero-length match would otherwise loop forever.
-#   The loop exists because ${var%%pat} and ${var#pat} can each split off only
-#   the FIRST match of a fixed string per expansion; each pass therefore
-#   removes one occurrence and re-runs until none remain.  Only parameter
-#   expansion is used, never regex or eval, so untrusted text in any argument
+#   no-op (returns HAYSTACK unchanged).  Bash's built-in global substitution
+#   performs all replacements in one pass, so the work is linear in the input
+#   size instead of quadratic.  Quoting NEEDLE and REPLACEMENT makes them
+#   literal: no glob, no regex, no eval, so untrusted text in any argument
 #   stays inert.
 replace_literal() {
-	local _rl_str="$1" _rl_needle="$2" _rl_repl="$3" _rl_out="" _rl_prefix
+	local _rl_str="$1" _rl_needle="$2" _rl_repl="$3"
 	[ -z "$_rl_needle" ] && { printf '%s\n' "$_rl_str"; return 0; }
-	while :; do
-		case "$_rl_str" in
-			*"$_rl_needle"*)
-				_rl_prefix=${_rl_str%%"$_rl_needle"*}
-				_rl_out="${_rl_out}${_rl_prefix}${_rl_repl}"
-				_rl_str=${_rl_str#*"$_rl_needle"}
-				;;
-			*)
-				printf '%s\n' "${_rl_out}${_rl_str}"
-				return 0
-				;;
-		esac
-	done
+	# Use Bash's built-in global substitution (C-level, linear) instead of
+	# the previous per-match loop, which copied the remaining input and
+	# accumulated output on every iteration (quadratic).  Quoting the needle
+	# and replacement makes them literal: no glob, no regex, no eval.
+	printf '%s\n' "${_rl_str//"${_rl_needle}"/"${_rl_repl}"}"
 }
 
 # replace_literal_line_start HAYSTACK NEEDLE REPLACEMENT

@@ -35,12 +35,14 @@
  	}
  	archive_handle->offset += namesize;
  
-@@ -119,7 +120,11 @@
+@@ -119,7 +120,13 @@
  	}
  	file_header->device = makedev(major, minor);
  
 -	if (archive_handle->filter(archive_handle) == EXIT_SUCCESS) {
-+	if (S_ISLNK(file_header->mode)) {
++	if (S_ISLNK(file_header->mode)
++	 && (file_header->link_target[0] == '/'
++	  || strstr(file_header->link_target, "..") != NULL)) {
 +		file_header->name[0] = '\0';
 +	}
 +	if (file_header->name[0] != '\0'

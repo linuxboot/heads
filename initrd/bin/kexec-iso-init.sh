@@ -1063,7 +1063,7 @@ _expand_iso_param_vars() {
 		# bare forms: replace only when followed by a non-identifier char or end
 		if [ "${_rest#"${_dlr}DEV_UUID"}" != "$_rest" ]; then
 			_rem=${_rest#"${_dlr}DEV_UUID"}
-			_ch=${_rem%"${_rem#?}"}
+			_ch=${_rem:0:1}
 			case "$_ch" in
 				''|[!A-Za-z0-9_])
 					_out="${_out}${DEV_UUID}"
@@ -1074,7 +1074,7 @@ _expand_iso_param_vars() {
 		fi
 		if [ "${_rest#"${_dlr}ISO_PATH"}" != "$_rest" ]; then
 			_rem=${_rest#"${_dlr}ISO_PATH"}
-			_ch=${_rem%"${_rem#?}"}
+			_ch=${_rem:0:1}
 			case "$_ch" in
 				''|[!A-Za-z0-9_])
 					_out="${_out}${ISO_PATH}"
@@ -1085,7 +1085,7 @@ _expand_iso_param_vars() {
 		fi
 		if [ "${_rest#"${_dlr}DEV"}" != "$_rest" ]; then
 			_rem=${_rest#"${_dlr}DEV"}
-			_ch=${_rem%"${_rem#?}"}
+			_ch=${_rem:0:1}
 			case "$_ch" in
 				''|[!A-Za-z0-9_])
 					_out="${_out}${DEV}"
@@ -1094,7 +1094,7 @@ _expand_iso_param_vars() {
 					;;
 			esac
 		fi
-		_ch=${_rest%"${_rest#?}"}
+		_ch=${_rest:0:1}
 		_out="${_out}${_ch}"
 		_rest=${_rest#?}
 	done
