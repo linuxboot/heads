@@ -386,6 +386,9 @@ EOF
 							# verified first; detached_kexec_signature_valid returns 1
 							# on failure and the reseal is refused here.
 							if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+								# Secret was already replaced; refresh display so stale
+								# TOTP/HOTP values are not left on screen, then refuse reseal.
+								update_totp && update_hotp || true
 								return 1
 							fi
 							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
@@ -599,6 +602,9 @@ update_hotp() {
 							# verified first; detached_kexec_signature_valid returns 1
 							# on failure and the reseal is refused here.
 							if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+								# Secret was already replaced; refresh display so stale
+								# TOTP/HOTP values are not left on screen, then refuse reseal.
+								update_totp && update_hotp || true
 								return 1
 							fi
 							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
@@ -665,6 +671,9 @@ update_hotp() {
 							# verified first; detached_kexec_signature_valid returns 1
 							# on failure and the reseal is refused here.
 							if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+								# Secret was already replaced; refresh display so stale
+								# TOTP/HOTP values are not left on screen, then refuse reseal.
+								update_totp && update_hotp || true
 								return 1
 							fi
 							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
@@ -1045,6 +1054,9 @@ show_tpm_totp_hotp_options_menu() {
 					# verified first; detached_kexec_signature_valid returns 1
 					# on failure and the reseal is refused here.
 					if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+						# Secret was already replaced; refresh display so stale
+						# TOTP/HOTP values are not left on screen, then refuse reseal.
+						update_totp && update_hotp || true
 						return 1
 					fi
 					reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
