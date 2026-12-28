@@ -665,13 +665,10 @@ update_hotp() {
 							# apply its own mount/policy (recovery with the flag unset, a documented
 							# return 1 under CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this
 							# status on this path, so no acceptance tail is needed.
-							# The gate's ignore-missing-boot path skipped signature validation and
-							# /boot is still not usable here, so the signature cannot be re-verified;
-							# refuse the reseal rather than let the helper mount /boot later and
-							# re-sign unverified content, mirroring the mounted branch's guard.
-							if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
-								return 1
-							fi
+							# The unverified-reseal refusal moved inside
+							# reseal_tpm_disk_decryption_key: it verifies the /boot volume it
+							# mounts, so a gate-skipped reseal is refused there without
+							# running the signature check against an unmounted directory.
 							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
 						fi
 					fi
@@ -1048,13 +1045,10 @@ show_tpm_totp_hotp_options_menu() {
 					# apply its own mount/policy (recovery with the flag unset, a documented
 					# return 1 under CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this
 					# status on this path, so no acceptance tail is needed.
-					# The gate's ignore-missing-boot path skipped signature validation and
-					# /boot is still not usable here, so the signature cannot be re-verified;
-					# refuse the reseal rather than let the helper mount /boot later and
-					# re-sign unverified content, mirroring the mounted branch's guard.
-					if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
-						return 1
-					fi
+					# The unverified-reseal refusal moved inside
+					# reseal_tpm_disk_decryption_key: it verifies the /boot volume it
+					# mounts, so a gate-skipped reseal is refused there without
+					# running the signature check against an unmounted directory.
 					reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
 				fi
 			fi
