@@ -76,7 +76,8 @@ adjust_cmd_line() {
 	DEBUG "adjust_cmd_line: original cmdline='$cmdline'"
 	# Strip the GRUB '---' separator (not a kernel param) but keep
 	# everything after it  --  those are initramfs params for the target OS.
-	cmdline=$(_squeeze_spaces "$(printf '%s\n' "$cmdline" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g' | sed "s/'\\([^']*\\)'/\\1/g")")
+	cmdline=$(_squeeze_spaces "$(printf '%s\n' "$cmdline" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g')")
+	cmdline=$(_strip_cmdline_quote_delimiters "$cmdline")
 	DEBUG "adjust_cmd_line: after removing --- separator='$cmdline'"
 	cmdline=$(_build_final_cmdline "$cmdline" "${cmdadd:-}" "${cmdremove:-}" "$CONFIG_BOOT_KERNEL_ADD")
 	DEBUG "adjust_cmd_line: after _build_final_cmdline='$cmdline'"
@@ -179,7 +180,7 @@ if [ "$adjusted_cmd_line" = "n" ]; then
 		# standalone ELF binaries (e.g. memtest86+) take no kernel
 		# command line and adding --append with ISO params breaks kexec.
 		if [ -n "$kernel_had_args" ]; then
-			set -- "$@" --append="$cmdadd"
+			set -- "$@" --append="$(_strip_cmdline_quote_delimiters "$cmdadd")"
 		fi
 	else
 		DIE "Failed to add required kernel commands: $cmdadd"

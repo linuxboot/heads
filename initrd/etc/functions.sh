@@ -2943,6 +2943,32 @@ _squeeze_spaces() {
 	printf '\n'
 }
 
+# Strip quote delimiters from kernel cmdline params without eval.
+# Removes single and double quote characters that act as delimiters while
+# preserving literal apostrophes inside double-quoted values and literal
+# double quotes inside single-quoted values.
+_strip_cmdline_quote_delimiters() {
+	printf '%s\n' "$1" | awk '{
+		out = ""
+		inq = ""
+		for (i = 1; i <= length($0); i++) {
+			c = substr($0, i, 1)
+			if (inq == "") {
+				if (c == "\047") { inq = "s"; continue }
+				if (c == "\"") { inq = "d"; continue }
+				out = out c
+			} else if (inq == "s") {
+				if (c == "\047") { inq = ""; continue }
+				out = out c
+			} else if (inq == "d") {
+				if (c == "\"") { inq = ""; continue }
+				out = out c
+			}
+		}
+		print out
+	}'
+}
+
 # replace_literal HAYSTACK NEEDLE REPLACEMENT
 #   Print HAYSTACK to stdout with every literal occurrence of NEEDLE replaced
 #   by REPLACEMENT.  Matching is byte-identical: no regex, no glob, no eval,
@@ -3903,10 +3929,14 @@ _build_final_cmdline() {
 	DEBUG "_build_final_cmdline: param_add='$_param_add' param_remove='$_param_remove' board_add='$_board_add'"
 	DEBUG "_build_final_cmdline: iso_params='$_iso_params'"
 
-	# Clean ADD: strip GRUB --- separator
+	# Clean ADD: strip GRUB --- separator and quote delimiters
 	_clean_add=$(_squeeze_spaces "$(printf '%s\n' "$_param_add" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g')")
+	_clean_add=$(_strip_cmdline_quote_delimiters "$_clean_add")
 
 	# Apply REMOVE to ADD, ISO params, and Board ADD
+	# Strip quote delimiters from board-added params too (without eval) so
+	# values like root='UUID=123' are normalized to root=UUID=123.
+	_board_add=$(_strip_cmdline_quote_delimiters "$_board_add")
 	for _remove_word in $_param_remove; do
 		_clean_add=" $_clean_add "
 		_clean_add=$(replace_literal "$_clean_add" " $_remove_word " " ")
