@@ -3929,6 +3929,10 @@ _build_final_cmdline() {
 	DEBUG "_build_final_cmdline: param_add='$_param_add' param_remove='$_param_remove' board_add='$_board_add'"
 	DEBUG "_build_final_cmdline: iso_params='$_iso_params'"
 
+	# Clean ISO params: strip GRUB --- separator and quote delimiters
+	_iso_params=$(_squeeze_spaces "$(printf '%s\n' "$_iso_params" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g')")
+	_iso_params=$(_strip_cmdline_quote_delimiters "$_iso_params")
+
 	# Clean ADD: strip GRUB --- separator and quote delimiters
 	_clean_add=$(_squeeze_spaces "$(printf '%s\n' "$_param_add" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g')")
 	_clean_add=$(_strip_cmdline_quote_delimiters "$_clean_add")
