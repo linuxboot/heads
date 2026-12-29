@@ -24,7 +24,7 @@ Setting any of these at build time sets the default setting.
 | CONFIG_BASIC_NO_AUTOMATIC_DEFAULT | In Basic mode: By default, Basic mode detects the default boot option during boot, so it does not need to be updated when the OS boot options change.  Enabling this setting uses a manually-specified boot option instead. |
 | CONFIG_BASIC_USB_AUTOBOOT | In Basic mode: Causes Heads to boot to a bootable USB flash drive by default if inserted.  Allows headless systems to perform OS recovery using appropriate bootable images designed for network recovery. |
 | CONFIG_IGNORE_MISSING_BOOT_DEV | Causes Heads to ignore missing boot devices. The user will not see respective errors and reports. The user can verify the firmware (TOTP/HOTP) and boot from USB. |
-| CONFIG_RESTRICTED_BOOT | 'Restricted' mode - runtime toggle, set via Options, Change Configuration Settings, then L. To enable: disable Basic mode and disable Ignore Missing Boot Dev first, then save config and reboot. When enabled, unsigned ISO boot is refused. To disable: confirm the prompt; on TPM boards this erases the sealed TOTP/HOTP secret, flashes the firmware, and reboots. |
+| CONFIG_RESTRICTED_BOOT | 'Restricted' mode - runtime toggle, set via Options, Change Configuration Settings, then L. To enable: disable Basic mode and disable Ignore Missing Boot Dev first, then save config and reboot. When enabled, unsigned ISO boot is refused. To disable: confirm the prompt; this flashes the firmware and reboots on all boards. On TPM boards, the sealed TOTP/HOTP secret is erased before flashing. |
 
 :point_right: TODO: document these:
 
