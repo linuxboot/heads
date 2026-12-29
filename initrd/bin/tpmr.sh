@@ -203,7 +203,10 @@ BEGIN {
 	}
 }
 $0 ~ pcr {
-	match($0, alg);
+	if (!match($0, alg)) {
+		print "Unparsable PCR" pcr " digest line in event log" > "/dev/stderr";
+		exit 1;
+	}
 	print gensub(alg, "\\1", "g", substr($0, RSTART, RLENGTH));
 }
 '
