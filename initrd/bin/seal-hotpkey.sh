@@ -170,18 +170,19 @@ show_pin_retries() {
 
 # Auto-try the factory default admin PIN only for a fresh OEM Key identity
 # with an untouched retry counter. The GPG UID includes the comment and email
-# ("OEM Key (OEM-generated key) <oem-...>"), so match "OEM Key" as a substring.
-# "OEM Diceware Key" (OEM Factory Reset mode, random PINs) does not contain the
-# contiguous "OEM Key" string.
+# ("OEM Key (OEM-generated key) <oem-...>"); extract the name part before " ("
+# and require an exact match so a customized identity merely containing "OEM Key"
+# does not trigger default-PIN attempts. "OEM Diceware Key" does not match exactly.
 admin_pin="12345678"
 month_secs="$((30 * 24 * 60 * 60))"
 gpg_user_name="$(gpg --list-keys --with-colons 2>/dev/null | grep -m 1 '^uid:' | cut -d: -f10)"
+gpg_name_only="$(printf '%s' "$gpg_user_name" | sed 's/ (.*//')"
 key_age_display="unknown"
 if [ "$gpg_key_create_time" -gt 0 ]; then
 	key_age_display="$(( (now_date - gpg_key_create_time) / 86400 ))d"
 fi
 admin_pin_status=1
-if ! printf '%s\n' "$gpg_user_name" | grep -Fq 'OEM Key'; then
+if [ "$gpg_name_only" != "OEM Key" ]; then
 	DEBUG "Not trying default PIN ($admin_pin): non-OEM identity '$gpg_user_name'"
 elif [ "$gpg_key_create_time" -gt 0 ] && [ "$((now_date - gpg_key_create_time))" -gt "$month_secs" ]; then
 	DEBUG "Not trying default PIN ($admin_pin): key_age=$key_age_display, name='$gpg_user_name'"
