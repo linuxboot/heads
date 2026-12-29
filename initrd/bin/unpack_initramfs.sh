@@ -73,6 +73,7 @@ cpio_stream_has_dotdot() {
 					if (magic!="303730373031" && magic!="303730373032") { st="DRAIN"; continue }
 					namesize=hdfield(substr(hdr,189,16))
 					filesize=hdfield(substr(hdr,109,16))
+					if (namesize > 8191) { bad=1; st="DRAIN"; continue }
 					namehex=""; namenul=0; got=0; need=namesize; st="NAME"
 					if (need==0) { st="NPAD"; need=al4(110); got=0 }
 				}
