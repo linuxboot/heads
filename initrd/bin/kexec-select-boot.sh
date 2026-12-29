@@ -646,6 +646,55 @@ save_default_option() {
 	option_confirm="n"
 }
 
+# Normalize quoting in command-line values for default comparison.
+# Keeps boot-file path tokens exact (kernel/initrd/module paths) so different
+# boot files cannot compare equal. Only append values and module kernel-param
+# values are normalized for legacy single-quote and redundant double-quote
+# wrappers.
+normalize_boot_option_for_cmp() {
+	local remaining="$1" field rest path params normalized="" first=1
+	while true; do
+		case "$remaining" in
+			*'|'*)
+				field=${remaining%%|*}
+				remaining=${remaining#*|}
+				;;
+			*)
+				field=$remaining
+				remaining=""
+				;;
+		esac
+		case "$field" in
+			append\ *)
+				rest=${field#append }
+				rest=$(printf '%s\n' "$rest" | sed "s/'\([^']*\)'/\1/g")
+				rest=$(printf '%s\n' "$rest" | sed 's/"\([^"]*\)"/\1/g')
+				field="append $rest"
+				;;
+			module\ *)
+				rest=${field#module }
+				path=${rest%% *}
+				if [ "$path" = "$rest" ]; then
+					field="module $path"
+				else
+					params=${rest#* }
+					params=$(printf '%s\n' "$params" | sed "s/'\([^']*\)'/\1/g")
+					params=$(printf '%s\n' "$params" | sed 's/"\([^"]*\)"/\1/g')
+					field="module $path $params"
+				fi
+				;;
+		esac
+		if [ "$first" -eq 1 ]; then
+			normalized="$field"
+			first=0
+		else
+			normalized="$normalized|$field"
+		fi
+		[ -z "$remaining" ] && break
+	done
+	printf '%s\n' "$normalized"
+}
+
 # Boot the saved default entry after verifying its manifest hashes match the files.
 default_select() {
 	# Attempt boot with expected parameters
@@ -656,10 +705,11 @@ default_select() {
 	# Check to see if entries have changed - useful for detecting grub update
 	expectedoption=$(cat $TMP_DEFAULT_FILE)
 	option=$(head -n $default_index $TMP_MENU_FILE | tail -1)
-	# Normalize GRUB single-quote wrappers for legacy saved defaults that
-	# predate quote stripping in parse-boot.sh.
-	expectedcmp=$(printf '%s\n' "$expectedoption" | sed "s/'\([^']*\)'/\1/g")
-	optioncmp=$(printf '%s\n' "$option" | sed "s/'\([^']*\)'/\1/g")
+	# Normalize legacy quoting in command-line values only. Keep boot-file
+	# path tokens (kernel/initrd/module paths) exact so different files cannot
+	# compare equal.
+	expectedcmp=$(normalize_boot_option_for_cmp "$expectedoption")
+	optioncmp=$(normalize_boot_option_for_cmp "$option")
 	if [ "$optioncmp" != "$expectedcmp" ]; then
 		if [ "$gui_menu" = "y" ]; then
 			# `|| true`: a dismissed dialog (Esc -> non-zero) must not abort the
