@@ -169,8 +169,11 @@ unpack_first_segment() {
 			;;
 		1f8b* | 1f9e*)
 			set +o pipefail
-			gunzip <"$unpack_archive" 2>/dev/null | cpio_stream_has_dotdot || true
-			_ps=("${PIPESTATUS[@]}")
+			if gunzip <"$unpack_archive" 2>/dev/null | cpio_stream_has_dotdot; then
+				_ps=("${PIPESTATUS[@]}")
+			else
+				_ps=("${PIPESTATUS[@]}")
+			fi
 			set -o pipefail
 			if [ "${_ps[0]:-1}" -ne 0 ]; then
 				WARN "Failed to decompress initramfs archive for traversal scan (gunzip rc=${_ps[0]:-1})"
@@ -183,8 +186,11 @@ unpack_first_segment() {
 			;;
 		fd37*)
 			set +o pipefail
-			unxz <"$unpack_archive" 2>/dev/null | cpio_stream_has_dotdot || true
-			_ps=("${PIPESTATUS[@]}")
+			if unxz <"$unpack_archive" 2>/dev/null | cpio_stream_has_dotdot; then
+				_ps=("${PIPESTATUS[@]}")
+			else
+				_ps=("${PIPESTATUS[@]}")
+			fi
 			set -o pipefail
 			if [ "${_ps[0]:-1}" -ne 0 ]; then
 				WARN "Failed to decompress initramfs archive for traversal scan (unxz rc=${_ps[0]:-1})"
@@ -197,8 +203,11 @@ unpack_first_segment() {
 			;;
 		28b5*)
 			set +o pipefail
-			( zstd-decompress -d <"$unpack_archive" 2>/dev/null || zstd -d <"$unpack_archive" 2>/dev/null ) | cpio_stream_has_dotdot || true
-			_ps=("${PIPESTATUS[@]}")
+			if ( zstd-decompress -d <"$unpack_archive" 2>/dev/null || zstd -d <"$unpack_archive" 2>/dev/null ) | cpio_stream_has_dotdot; then
+				_ps=("${PIPESTATUS[@]}")
+			else
+				_ps=("${PIPESTATUS[@]}")
+			fi
 			set -o pipefail
 			if [ "${_ps[0]:-1}" -ne 0 ]; then
 				WARN "Failed to decompress initramfs archive for traversal scan (zstd rc=${_ps[0]:-1})"
