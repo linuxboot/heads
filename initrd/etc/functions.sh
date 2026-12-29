@@ -1176,6 +1176,21 @@ pause_recovery() {
 combine_configs() {
 	TRACE_FUNC
 	cat /etc/config* >/tmp/config
+	# Dynamic TPM detection overrides merged config when no TPM device is present.
+	# This also covers later re-combines (e.g. set_user_config) that re-source /tmp/config.
+	if [ ! -e /dev/tpm0 ]; then
+		local declared_tpm
+		# Read the effective merged value with shell assignment semantics.
+		declared_tpm=$( ( . /etc/config >/dev/null 2>&1; printf '%s' "${CONFIG_TPM-}" ) )
+		if [ "$declared_tpm" = "y" ]; then
+			WARN "No TPM device (/dev/tpm0) found, but board declares CONFIG_TPM=y; keeping CONFIG_TPM enabled so TPM/TOTP errors remain visible"
+		else
+			DEBUG "No TPM device (/dev/tpm0) found; disabling CONFIG_TPM and CONFIG_TPM2_TOOLS for no-TPM board"
+			sed -i '/^export CONFIG_TPM=/d;/^CONFIG_TPM=/d;/^export CONFIG_TPM2_TOOLS=/d;/^CONFIG_TPM2_TOOLS=/d' /tmp/config 2>/dev/null || true
+			echo 'export CONFIG_TPM="n"' >>/tmp/config
+			echo 'export CONFIG_TPM2_TOOLS="n"' >>/tmp/config
+		fi
+	fi
 }
 
 replace_config() {
@@ -1646,6 +1661,10 @@ confirm_totp() {
 
 reseal_tpm_disk_decryption_key() {
 	TRACE_FUNC
+	if [ "$CONFIG_TPM" != "y" ]; then
+		DEBUG "Skipping TPM disk key reseal: TPM is disabled"
+		return 0
+	fi
 	local GPG_KEY_COUNT
 	if tpm_reset_required; then
 		WARN "Cannot reseal TPM disk decryption key while TPM state is marked invalid. Reset the TPM first (Options -> TPM/TOTP/HOTP Options -> Reset the TPM)."
@@ -1683,6 +1702,15 @@ reseal_tpm_disk_decryption_key() {
 	fi
 
 	if [ -s /boot/kexec_key_devices.txt ] || [ -s /boot/kexec_key_lvm.txt ]; then
+		# The integrity gate skips signature validation only when /boot is
+		# missing in ignore mode; the caller-side guards verified whatever
+		# view they had, not the volume this helper mounts and signs. When
+		# the gate skipped validation, verify the mounted volume before any
+		# reseal write so the signed view is the verified one. Gate-validated
+		# paths and reset flows are unchanged.
+		if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+			return 1
+		fi
 		STATUS "Validating TPM rollback counter before resealing"
 		preflight_rollback_counter_before_reseal
 		STATUS_OK "TPM rollback counter validated"
@@ -2249,7 +2277,7 @@ read_hotp_counter() {
 	TRACE_FUNC
 	local hotp_counter_value HOTP_COUNTER_FILE
 	HOTP_COUNTER_FILE="/tmp/hotp_counter_value"
-  rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
+	rm -f "$HOTP_COUNTER_FILE" 2>/dev/null
 	if [ "$CONFIG_TPM" != "y" ]; then
 		local HOTP_COUNTER_BOOT
 		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
@@ -2288,6 +2316,53 @@ read_hotp_counter() {
 	return 0
 }
 
+decrement_hotp_counter() {
+	TRACE_FUNC
+	local hotp_counter_value tmp_counter
+	if [ -z "${1+x}" ]; then
+		DIE "No HOTP counter value passed"
+	fi
+	hotp_counter_value="$((10#$1 - 1))"
+	if [ "$hotp_counter_value" -lt 0 ]; then
+		DEBUG "decrement_hotp_counter: stored counter is already zero, cannot roll back"
+		return 1
+	fi
+	if [ "$CONFIG_TPM" != "y" ]; then
+		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
+		mount -o remount,rw /boot
+		tmp_counter=$(mktemp "${HOTP_COUNTER_BOOT}.XXXXXX") || {
+			DEBUG "decrement_hotp_counter: unable to create temp file for $HOTP_COUNTER_BOOT; the stored counter stays one step ahead"
+			mount -o remount,ro /boot
+			return 1
+		}
+		if ! echo "$hotp_counter_value" > "$tmp_counter" \
+			|| ! mv -f "$tmp_counter" "$HOTP_COUNTER_BOOT"; then
+			DEBUG "decrement_hotp_counter: unable to update $HOTP_COUNTER_BOOT; the stored counter stays one step ahead"
+			rm -f "$tmp_counter" 2>/dev/null
+			mount -o remount,ro /boot
+			return 1
+		fi
+		mount -o remount,ro /boot
+		DEBUG "decrement_hotp_counter: no-TPM HOTP counter rolled back to $hotp_counter_value"
+	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
+		# TPM2 NV counters only move forward; they cannot roll back.
+		DEBUG "decrement_hotp_counter: TPM2 HOTP counter is monotonic, cannot roll back"
+		return 1
+	else
+		# TPM1.2
+		# nonfatal: a seal failure returns 1 with a report instead of
+		# DIEing out of the caller's shell, so the caller's look-ahead
+		# guidance runs.
+		seal_tpm1_hotp_counter "$hotp_counter_value" nonfatal || {
+			DEBUG "decrement_hotp_counter: TPM1 NVRAM seal failed; stored counter state is unknown"
+			return 1
+		}
+		DEBUG "decrement_hotp_counter: TPM1 HOTP counter resealed to $hotp_counter_value"
+	fi
+	return 0
+}
+
+
 increment_hotp_counter() {
 	TRACE_FUNC
 	local hotp_counter_value
@@ -2301,6 +2376,7 @@ increment_hotp_counter() {
 		echo "$hotp_counter_value" > "$HOTP_COUNTER_BOOT" ||
 			DIE "Unable to create hotp counter file"
 		mount -o remount,ro /boot
+		DEBUG "increment_hotp_counter: no-TPM HOTP counter advanced to $hotp_counter_value"
 	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
 		# TPM2: counter_increment tries bare nvincrement (index auth) first,
 		# then retries with owner auth using -pwdc value if provided.
@@ -2323,10 +2399,12 @@ increment_hotp_counter() {
 		); then
 			DIE "HOTP counter increment failed. Reset the TPM using the GUI menu (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) to clear the counter and allow a fresh one to be created."
 		fi
+		DEBUG "increment_hotp_counter: TPM2 HOTP counter incremented to $hotp_counter_value"
 		rm -f "$PCR_FILE" 2>/dev/null
 	else
 		# TPM1.2
 		seal_tpm1_hotp_counter "$hotp_counter_value"
+		DEBUG "increment_hotp_counter: TPM1 HOTP counter resealed to $hotp_counter_value"
 	fi
 	return 0
 }
