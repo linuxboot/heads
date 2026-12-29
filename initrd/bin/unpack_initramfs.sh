@@ -168,17 +168,44 @@ unpack_first_segment() {
 			fi
 			;;
 		1f8b* | 1f9e*)
-			if (gunzip <"$unpack_archive" 2>/dev/null || true) | cpio_stream_has_dotdot; then
+			set +o pipefail
+			gunzip <"$unpack_archive" 2>/dev/null | cpio_stream_has_dotdot || true
+			_ps=("${PIPESTATUS[@]}")
+			set -o pipefail
+			if [ "${_ps[0]:-1}" -ne 0 ]; then
+				WARN "Failed to decompress initramfs archive for traversal scan (gunzip rc=${_ps[0]:-1})"
+				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
+				return 1
+			fi
+			if [ "${_ps[1]:-1}" -eq 0 ]; then
 				DIE "Refusing initramfs archive with '..' path traversal"
 			fi
 			;;
 		fd37*)
-			if (unxz <"$unpack_archive" 2>/dev/null || true) | cpio_stream_has_dotdot; then
+			set +o pipefail
+			unxz <"$unpack_archive" 2>/dev/null | cpio_stream_has_dotdot || true
+			_ps=("${PIPESTATUS[@]}")
+			set -o pipefail
+			if [ "${_ps[0]:-1}" -ne 0 ]; then
+				WARN "Failed to decompress initramfs archive for traversal scan (unxz rc=${_ps[0]:-1})"
+				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
+				return 1
+			fi
+			if [ "${_ps[1]:-1}" -eq 0 ]; then
 				DIE "Refusing initramfs archive with '..' path traversal"
 			fi
 			;;
 		28b5*)
-			if (zstd-decompress -d <"$unpack_archive" 2>/dev/null || zstd -d <"$unpack_archive" 2>/dev/null || true) | cpio_stream_has_dotdot; then
+			set +o pipefail
+			( zstd-decompress -d <"$unpack_archive" 2>/dev/null || zstd -d <"$unpack_archive" 2>/dev/null ) | cpio_stream_has_dotdot || true
+			_ps=("${PIPESTATUS[@]}")
+			set -o pipefail
+			if [ "${_ps[0]:-1}" -ne 0 ]; then
+				WARN "Failed to decompress initramfs archive for traversal scan (zstd rc=${_ps[0]:-1})"
+				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
+				return 1
+			fi
+			if [ "${_ps[1]:-1}" -eq 0 ]; then
 				DIE "Refusing initramfs archive with '..' path traversal"
 			fi
 			;;
