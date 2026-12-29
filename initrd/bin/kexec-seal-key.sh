@@ -180,6 +180,16 @@ dd \
 	DIE "Unable to generate random key of 128 bytes"
 STATUS_OK "LUKS TPM Disk Unlock Key generated"
 
+if [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
+	# Fail before any key slot changes if the PCR 4 replay cannot run.
+	DEBUG "Preflighting PCR 4 replay before key slot changes"
+	if ! tpmr.sh calcfuturepcr 4 >/dev/null; then
+		WARN "PCR 4 replay preflight failed; refusing to change key slots"
+		DIE "Unable to replay PCR 4 from the TPM event log; key slots unchanged"
+	fi
+	DEBUG "PCR 4 replay preflight succeeded"
+fi
+
 previous_luks_header_version=0
 for dev in $key_devices; do
 	# Check and store LUKS version of the devices to be used later
