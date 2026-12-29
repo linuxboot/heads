@@ -21,6 +21,14 @@ TRACE_FUNC
 # consuming trailing data or tell us the member/frame length.  The script
 # succeeds with whatever was extracted, since this is used to extract particular
 # files and boot can proceed as long as those files were found.
+#
+# Real call sites / use cases:
+# - kexec-iso-init.sh: unpack ISO initramfs to inspect or extract boot content
+#   from untrusted boot media.
+# - kexec-save-default.sh (save_key path, TPM DUK/disk unlock key default boot
+#   setup): unpack selected /boot initrd to read crypttab entries and prepare
+#   kexec key injection overrides.
+# - inject_firmware.sh: unpack initrd to inject firmware blobs.
 
 INITRAMFS_ARCHIVE="$1"
 DEST_DIR="$2"
