@@ -295,6 +295,8 @@ confirm_menu_option() {
 				b|B) option_confirm="b"; return 0 ;;
 				e|E)
 					if [ "$CONFIG_RESTRICTED_BOOT" = "y" ]; then
+						WARN "Restricted Boot: boot entry editing is disabled"
+						DEBUG "Ignoring denied edit request (restricted boot policy)"
 						continue
 					fi
 					edit_boot_entry || true; continue ;;
