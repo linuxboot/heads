@@ -282,6 +282,12 @@ rm -rf build/ppc64/UNTESTED_talos-2
 Then rebuild from the same checkout. Treat a report that merely re-hashes
 existing artifacts as reporting, not reproducing.
 
+Local clean is not enough for a CI comparison. The Talos CI job restores
+`build/ppc64` and refreshes build stamps before running `make`, so a cached CI
+build can reuse earlier outputs. Force a Talos CI cache miss before comparing
+reports, for example by bumping `CACHE_VERSION` in `.circleci/config.yml` or by
+using a fresh cache key context.
+
 ### Different commits: embedded metadata changes
 
 `tools.cpio` contains `./etc/config`, which embeds `GIT_HASH` from
