@@ -2343,6 +2343,7 @@ decrement_hotp_counter() {
 			return 1
 		fi
 		mount -o remount,ro /boot
+		DEBUG "decrement_hotp_counter: no-TPM HOTP counter rolled back to $hotp_counter_value"
 	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
 		# TPM2 NV counters only move forward; they cannot roll back.
 		DEBUG "decrement_hotp_counter: TPM2 HOTP counter is monotonic, cannot roll back"
@@ -2356,6 +2357,7 @@ decrement_hotp_counter() {
 			DEBUG "decrement_hotp_counter: TPM1 NVRAM seal failed; stored counter state is unknown"
 			return 1
 		}
+		DEBUG "decrement_hotp_counter: TPM1 HOTP counter resealed to $hotp_counter_value"
 	fi
 	return 0
 }
@@ -2374,6 +2376,7 @@ increment_hotp_counter() {
 		echo "$hotp_counter_value" > "$HOTP_COUNTER_BOOT" ||
 			DIE "Unable to create hotp counter file"
 		mount -o remount,ro /boot
+		DEBUG "increment_hotp_counter: no-TPM HOTP counter advanced to $hotp_counter_value"
 	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
 		# TPM2: counter_increment tries bare nvincrement (index auth) first,
 		# then retries with owner auth using -pwdc value if provided.
@@ -2396,10 +2399,12 @@ increment_hotp_counter() {
 		); then
 			DIE "HOTP counter increment failed. Reset the TPM using the GUI menu (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) to clear the counter and allow a fresh one to be created."
 		fi
+		DEBUG "increment_hotp_counter: TPM2 HOTP counter incremented to $hotp_counter_value"
 		rm -f "$PCR_FILE" 2>/dev/null
 	else
 		# TPM1.2
 		seal_tpm1_hotp_counter "$hotp_counter_value"
+		DEBUG "increment_hotp_counter: TPM1 HOTP counter resealed to $hotp_counter_value"
 	fi
 	return 0
 }

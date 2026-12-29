@@ -567,9 +567,13 @@ update_hotp() {
 		STATUS "Verifying HOTP code"
 		hotp_verification check "$HOTP" >/tmp/hotp_check 2>&1
 		hotp_exit=$?
+		if [ "$hotp_exit" -ne 0 ]; then
+			DEBUG "hotp_verification check failed (attempt $attempt/3, exit $hotp_exit): $(tr '\n' ' ' </tmp/hotp_check 2>/dev/null)"
+		fi
 		# NK3 reports an unconfigured slot as RET_SLOT_NOT_CONFIGURED (exit 3);
 		# detect by output so we can use the existing slot-not-programmed path.
 		if [ "$hotp_exit" -eq 3 ] && grep -qi "slot.*not configured\|slot not programmed" /tmp/hotp_check 2>/dev/null; then
+			DEBUG "HOTP exit 3 indicates NK3 slot not configured; remapping to slot-not-programmed path"
 			hotp_exit=6
 		fi
 		case "$hotp_exit" in
@@ -580,11 +584,13 @@ update_hotp() {
 			return
 			;;
 		4 | 7) # 4: code incorrect, 7: not a valid HOTP code — no point retrying same code
+			WARN "HOTP verification returned invalid code (attempt $attempt/3, exit $hotp_exit)"
 			HOTP="Invalid code"
 			BG_COLOR_MAIN_MENU="error"
 			break
 			;;
 		6) # EXIT_SLOT_NOT_PROGRAMMED — sealing was never completed or failed mid-way
+			DEBUG "HOTP verification indicates slot not configured/programmed (exit $hotp_exit)"
 			INTEGRITY_GATE_REQUIRED="y"
 			HOTP="HOTP slot not configured"
 			BG_COLOR_MAIN_MENU="warning"

@@ -102,9 +102,21 @@ HOTP_COUNTER_RESTORE_PENDING="n"
 restore_saved_hotp_counter() {
 	if [ "$HOTP_COUNTER_RESTORE_PENDING" = "y" ] && [ "$HOTP_COUNTER_SAVED" = "y" ]; then
 		HOTP_COUNTER_RESTORE_PENDING="n"
-		mount -o remount,rw /boot 2>/dev/null || true
-		printf '%s\n' "$HOTP_COUNTER_PREV" > /boot/kexec_hotp_counter 2>/dev/null || true
-		mount -o remount,ro /boot 2>/dev/null || true
+		DEBUG "Restoring previous no-TPM HOTP counter ($HOTP_COUNTER_PREV) to /boot/kexec_hotp_counter"
+		if ! mount -o remount,rw /boot 2>/dev/null; then
+			WARN "Failed to remount /boot rw; cannot restore HOTP counter to $HOTP_COUNTER_PREV"
+			return
+		fi
+		if ! printf '%s\n' "$HOTP_COUNTER_PREV" > /boot/kexec_hotp_counter 2>/dev/null; then
+			WARN "Failed to write restored HOTP counter $HOTP_COUNTER_PREV to /boot/kexec_hotp_counter"
+			mount -o remount,ro /boot 2>/dev/null || WARN "Failed to remount /boot ro after HOTP counter restore write failure"
+			return
+		fi
+		if ! mount -o remount,ro /boot 2>/dev/null; then
+			WARN "Failed to remount /boot ro after restoring HOTP counter to $HOTP_COUNTER_PREV"
+			return
+		fi
+		DEBUG "Restored previous no-TPM HOTP counter to $HOTP_COUNTER_PREV"
 	fi
 }
 trap restore_saved_hotp_counter EXIT
@@ -119,6 +131,7 @@ if [ "$CONFIG_TPM" != "y" ] && [ -r /boot/kexec_hotp_counter ]; then
 	HOTP_COUNTER_PREV="$(cat /boot/kexec_hotp_counter)"
 	HOTP_COUNTER_SAVED="y"
 	HOTP_COUNTER_RESTORE_PENDING="y"
+	DEBUG "Saved previous no-TPM HOTP counter $HOTP_COUNTER_PREV; restore armed in case sealing fails"
 fi
 create_hotp_counter || DIE "Unable to create HOTP counter"
 if ! hotp_counter_value="$(read_hotp_counter)"; then
