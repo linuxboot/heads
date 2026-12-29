@@ -440,6 +440,58 @@ EOF
 	fi
 }
 
+confirm_hotp_generation() {
+	TRACE_FUNC
+	local hotp_check_exit hotp_counter_value hotp_fail_reason
+	HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh)
+	if [ -z "$HOTP" ]; then
+		# unseal-hotp.sh may exit before incrementing, or after a TPM2
+		# counter increment whose output could not be written or
+		# returned. The stored counter state cannot be confirmed here.
+		DEBUG "confirm_hotp_generation: unseal produced no code; counter state unknown"
+		hotp_fail_reason="The newly generated HOTP secret could not be unsealed for confirmation.\n\nThe stored counter state could not be confirmed. If verification later fails, the HOTP look-ahead window will absorb a single counter advance on the next successful verification, or regenerate the HOTP secret."
+	else
+		hotp_verification check "$HOTP" >/dev/null 2>&1
+		hotp_check_exit=$?
+		case "$hotp_check_exit" in
+		0)
+			HOTP="Success"
+			BG_COLOR_MAIN_MENU="normal"
+			return 0
+			;;
+		# The dongle provably did not advance: the code was never
+		# delivered (1, 7, 100), rejected before verification (2, 5, 6),
+		# or compared without a match (4).
+		1 | 2 | 4 | 5 | 6 | 7 | 100)
+			WARN "confirm_hotp_generation: check exit $hotp_check_exit; dongle did not advance"
+			if hotp_counter_value="$(HEADS_NONFATAL_UNSEAL=y read_hotp_counter)" &&
+				decrement_hotp_counter "$hotp_counter_value"; then
+				hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed, but the stored counter was rolled back to stay in sync with the $DONGLE_BRAND."
+			else
+				if [ "$CONFIG_TPM" = "y" ] && [ "$CONFIG_TPM2_TOOLS" != "y" ]; then
+					hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed. The stored counter could not be rolled back and its state is unknown; if verification later fails, the HOTP look-ahead window will absorb a single counter advance on the next successful verification, or regenerate the HOTP secret."
+				else
+					hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed. The stored counter could not be rolled back and is one step ahead of the $DONGLE_BRAND; its look-ahead window will absorb the difference on the next successful verification."
+				fi
+			fi
+			;;
+		*)
+			# Exit 3 (unknown error), 8 (connection lost during the
+			# process), or anything else: the dongle may have matched
+			# and advanced.
+			WARN "confirm_hotp_generation: check exit $hotp_check_exit; dongle state unknown"
+			hotp_fail_reason="The confirmation check of the newly generated HOTP secret could not be completed. The $DONGLE_BRAND may or may not have advanced its counter, so the stored counter was left unchanged; it is either in sync or one step ahead, and the look-ahead window will absorb the difference on the next successful verification."
+			;;
+		esac
+	fi
+	HOTP="Unverified"
+	BG_COLOR_MAIN_MENU="warning"
+	whiptail_warning --title "HOTP Confirmation Failed" \
+		--msgbox "$hotp_fail_reason\n\nVerify again with 'Refresh TOTP/HOTP' in the main menu. If verification keeps failing, generate a new TOTP/HOTP secret (Options -> TPM/TOTP/HOTP Options -> Generate new TOTP/HOTP secret)." 0 80
+	return 1
+}
+
+
 update_hotp() {
 	TRACE_FUNC
 	HOTP="Unverified"
@@ -587,14 +639,7 @@ update_hotp() {
 				if generate_totp_hotp; then
 					if [ "$CONFIG_TPM" = "y" ]; then
 						update_totp || true
-						HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh 2>/dev/null)
-						if [ -n "$HOTP" ] && hotp_verification check "$HOTP" >/dev/null 2>&1; then
-							HOTP="Success"
-							BG_COLOR_MAIN_MENU="normal"
-						else
-							HOTP="Error checking code"
-							BG_COLOR_MAIN_MENU="error"
-						fi
+						confirm_hotp_generation
 						if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null; then
 							# The gate's ignore-missing-boot path skipped signature
 							# validation, but /boot is present now.  A reseal re-signs
@@ -616,16 +661,7 @@ update_hotp() {
 							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
 						fi
 					else
-						HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh 2>/dev/null)
-						if [ -n "$HOTP" ] && hotp_verification check "$HOTP" >/dev/null 2>&1; then
-							HOTP="Success"
-							BG_COLOR_MAIN_MENU="normal"
-						else
-							# Do not expose raw HOTP code. A single unseal increments the
-							# stored counter; retrying unseal would desync it.
-							HOTP="Error checking code"
-							BG_COLOR_MAIN_MENU="error"
-						fi
+						confirm_hotp_generation
 					fi
 				fi
 			fi
@@ -656,14 +692,7 @@ update_hotp() {
 					--yesno "This will erase your old secret and replace it with a new one!\n\nDo you want to proceed?" 0 80); then
 					if generate_totp_hotp; then
 						update_totp || true
-						HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh 2>/dev/null)
-						if [ -n "$HOTP" ] && hotp_verification check "$HOTP" >/dev/null 2>&1; then
-							HOTP="Success"
-							BG_COLOR_MAIN_MENU="normal"
-						else
-							HOTP="Error checking code"
-							BG_COLOR_MAIN_MENU="error"
-						fi
+						confirm_hotp_generation
 						if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null; then
 							# The gate's ignore-missing-boot path skipped signature
 							# validation, but /boot is present now.  A reseal re-signs
@@ -715,16 +744,7 @@ update_hotp() {
 				if gate_reseal_with_integrity_report && (whiptail_warning --title 'Generate new TOTP/HOTP secret' \
 					--yesno "This will erase your old secret and replace it with a new one!\n\nDo you want to proceed?" 0 80); then
 					if generate_totp_hotp; then
-						HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh 2>/dev/null)
-						if [ -n "$HOTP" ] && hotp_verification check "$HOTP" >/dev/null 2>&1; then
-							HOTP="Success"
-							BG_COLOR_MAIN_MENU="normal"
-						else
-							# Do not expose raw HOTP code. A single unseal increments the
-							# stored counter; retrying unseal would desync it.
-							HOTP="Error checking code"
-							BG_COLOR_MAIN_MENU="error"
-						fi
+						confirm_hotp_generation
 					fi
 				fi
 				;;
@@ -764,16 +784,7 @@ update_hotp() {
 				if gate_reseal_with_integrity_report && (whiptail_warning --title 'Generate new TOTP/HOTP secret' \
 					--yesno "This will erase your old secret and replace it with a new one!\n\nDo you want to proceed?" 0 80); then
 					if generate_totp_hotp; then
-						HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh 2>/dev/null)
-						if [ -n "$HOTP" ] && hotp_verification check "$HOTP" >/dev/null 2>&1; then
-							HOTP="Success"
-							BG_COLOR_MAIN_MENU="normal"
-						else
-							# Do not expose raw HOTP code. A single unseal increments the
-							# stored counter; retrying unseal would desync it.
-							HOTP="Error checking code"
-							BG_COLOR_MAIN_MENU="error"
-						fi
+						confirm_hotp_generation
 					fi
 				fi
 				;;

@@ -1181,7 +1181,7 @@ combine_configs() {
 	if [ ! -e /dev/tpm0 ]; then
 		local declared_tpm
 		# Read the effective merged value with shell assignment semantics.
-		declared_tpm=$( ( . /tmp/config >/dev/null 2>&1; printf '%s' "${CONFIG_TPM-}" ) )
+		declared_tpm=$( ( . /etc/config >/dev/null 2>&1; printf '%s' "${CONFIG_TPM-}" ) )
 		if [ "$declared_tpm" = "y" ]; then
 			WARN "No TPM device (/dev/tpm0) found, but board declares CONFIG_TPM=y; keeping CONFIG_TPM enabled so TPM/TOTP errors remain visible"
 		else
@@ -2315,6 +2315,51 @@ read_hotp_counter() {
 	echo -n "$hotp_counter_value"
 	return 0
 }
+
+decrement_hotp_counter() {
+	TRACE_FUNC
+	local hotp_counter_value tmp_counter
+	if [ -z "${1+x}" ]; then
+		DIE "No HOTP counter value passed"
+	fi
+	hotp_counter_value="$((10#$1 - 1))"
+	if [ "$hotp_counter_value" -lt 0 ]; then
+		DEBUG "decrement_hotp_counter: stored counter is already zero, cannot roll back"
+		return 1
+	fi
+	if [ "$CONFIG_TPM" != "y" ]; then
+		HOTP_COUNTER_BOOT="/boot/kexec_hotp_counter"
+		mount -o remount,rw /boot
+		tmp_counter=$(mktemp "${HOTP_COUNTER_BOOT}.XXXXXX") || {
+			DEBUG "decrement_hotp_counter: unable to create temp file for $HOTP_COUNTER_BOOT; the stored counter stays one step ahead"
+			mount -o remount,ro /boot
+			return 1
+		}
+		if ! echo "$hotp_counter_value" > "$tmp_counter" \
+			|| ! mv -f "$tmp_counter" "$HOTP_COUNTER_BOOT"; then
+			DEBUG "decrement_hotp_counter: unable to update $HOTP_COUNTER_BOOT; the stored counter stays one step ahead"
+			rm -f "$tmp_counter" 2>/dev/null
+			mount -o remount,ro /boot
+			return 1
+		fi
+		mount -o remount,ro /boot
+	elif [ "$CONFIG_TPM2_TOOLS" = "y" ]; then
+		# TPM2 NV counters only move forward; they cannot roll back.
+		DEBUG "decrement_hotp_counter: TPM2 HOTP counter is monotonic, cannot roll back"
+		return 1
+	else
+		# TPM1.2
+		# nonfatal: a seal failure returns 1 with a report instead of
+		# DIEing out of the caller's shell, so the caller's look-ahead
+		# guidance runs.
+		seal_tpm1_hotp_counter "$hotp_counter_value" nonfatal || {
+			DEBUG "decrement_hotp_counter: TPM1 NVRAM seal failed; stored counter state is unknown"
+			return 1
+		}
+	fi
+	return 0
+}
+
 
 increment_hotp_counter() {
 	TRACE_FUNC
