@@ -3938,12 +3938,34 @@ _build_final_cmdline() {
 	# values like root='UUID=123' are normalized to root=UUID=123.
 	_board_add=$(_strip_cmdline_quote_delimiters "$_board_add")
 	for _remove_word in $_param_remove; do
-		_clean_add=" $_clean_add "
-		_clean_add=$(replace_literal "$_clean_add" " $_remove_word " " ")
-		_iso_params=" $_iso_params "
-		_iso_params=$(replace_literal "$_iso_params" " $_remove_word " " ")
-		_board_add=" $_board_add "
-		_board_add=$(replace_literal "$_board_add" " $_remove_word " " ")
+		_rw_unquoted=$(_strip_cmdline_quote_delimiters "$_remove_word")
+		[ -z "$_rw_unquoted" ] && continue
+		# Remove unquoted form and equivalent quoted-value forms.
+		# This catches GRUB/BLS/syslinux params that keep quote delimiters.
+		case "$_rw_unquoted" in
+		*=*)
+			_rw_key=${_rw_unquoted%%=*}
+			_rw_val=${_rw_unquoted#*=}
+			for _rw in "$_rw_unquoted" "${_rw_key}=\"${_rw_val}\"" "${_rw_key}='${_rw_val}'"; do
+				_clean_add=" $_clean_add "
+				_clean_add=$(replace_literal "$_clean_add" " $_rw " " ")
+				_iso_params=" $_iso_params "
+				_iso_params=$(replace_literal "$_iso_params" " $_rw " " ")
+				_board_add=" $_board_add "
+				_board_add=$(replace_literal "$_board_add" " $_rw " " ")
+			done
+			;;
+		*)
+			for _rw in "$_rw_unquoted" "\"${_rw_unquoted}\"" "'${_rw_unquoted}'"; do
+				_clean_add=" $_clean_add "
+				_clean_add=$(replace_literal "$_clean_add" " $_rw " " ")
+				_iso_params=" $_iso_params "
+				_iso_params=$(replace_literal "$_iso_params" " $_rw " " ")
+				_board_add=" $_board_add "
+				_board_add=$(replace_literal "$_board_add" " $_rw " " ")
+			done
+			;;
+		esac
 	done
 	_clean_add=$(_squeeze_spaces "$_clean_add")
 	_iso_params=$(_squeeze_spaces "$_iso_params")
