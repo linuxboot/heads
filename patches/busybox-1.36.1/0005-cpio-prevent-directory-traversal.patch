@@ -35,12 +35,18 @@
  	}
  	archive_handle->offset += namesize;
  
-@@ -119,7 +120,49 @@
+@@ -119,7 +120,55 @@
  	}
  	file_header->device = makedev(major, minor);
  
 -	if (archive_handle->filter(archive_handle) == EXIT_SUCCESS) {
 +	if (S_ISLNK(file_header->mode)) {
++		/*
++		 * Reject symlinks that would resolve outside the extraction tree.
++		 * Absolute targets are rejected. Relative targets are walked against
++		 * the symlink's directory depth so ../ escapes are caught. A rejected
++		 * link is neutralized by clearing the name so it is not extracted.
++		 */
 +		const char *lt = file_header->link_target;
 +		int bad_link = (lt[0] == '/');
 +		if (!bad_link) {
