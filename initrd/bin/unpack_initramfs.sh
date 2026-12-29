@@ -46,7 +46,11 @@ fi
 # member names, so file contents cannot trigger false positives.  Returns 0
 # (unsafe) when a traversal component is found, 1 when clean.  Reads the full
 # stream so callers do not see SIGPIPE under pipefail.
+# Returns: 0 = traversal found, 1 = clean, 2 = scanner error.
 cpio_stream_has_dotdot() {
+	local _pf=0 _ps
+	set -o | grep -qE '^pipefail[[:space:]]+on' && _pf=1
+	set +o pipefail
 	hexdump -v -e '16/1 "%02x " "\n"' 2>/dev/null | awk '
 	function hd(h,   i,c,v,cl) {
 		v=0; h=tolower(h)
@@ -122,6 +126,16 @@ cpio_stream_has_dotdot() {
 	}
 	END { exit (bad ? 0 : 1) }
 	'
+	_ps=("${PIPESTATUS[@]}")
+	[ "$_pf" -eq 1 ] && set -o pipefail
+	if [ "${_ps[0]:-2}" -ne 0 ]; then
+		return 2
+	fi
+	case "${_ps[1]:-2}" in
+	0) return 0 ;;
+	1) return 1 ;;
+	*) return 2 ;;
+	esac
 }
 
 # Consume zero bytes, the first nonzero byte read (if any) is repeated on stdout
@@ -171,8 +185,14 @@ unpack_first_segment() {
 	if [ -z "$CPIO_SAFE_FLAG" ]; then
 		case "$magic" in
 		303730373031* | 303730373032*)
-			if cpio_stream_has_dotdot <"$unpack_archive"; then
+			cpio_stream_has_dotdot <"$unpack_archive"
+			_scan_rc=$?
+			if [ "$_scan_rc" -eq 0 ]; then
 				DIE "Refusing initramfs archive with '..' path traversal"
+			elif [ "$_scan_rc" -ne 1 ]; then
+				WARN "Failed to scan initramfs archive for '..' path traversal (scanner rc=$_scan_rc)"
+				DEBUG "Refusing extraction: cannot verify initramfs is free of '..' traversal"
+				return 1
 			fi
 			;;
 		1f8b* | 1f9e*)
@@ -188,8 +208,13 @@ unpack_first_segment() {
 				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
 				return 1
 			fi
-			if [ "${_ps[1]:-1}" -eq 0 ]; then
+			_scan_rc="${_ps[1]:-2}"
+			if [ "$_scan_rc" -eq 0 ]; then
 				DIE "Refusing initramfs archive with '..' path traversal"
+			elif [ "$_scan_rc" -ne 1 ]; then
+				WARN "Failed to scan decompressed initramfs archive for '..' path traversal (scanner rc=$_scan_rc)"
+				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
+				return 1
 			fi
 			;;
 		fd37*)
@@ -205,8 +230,13 @@ unpack_first_segment() {
 				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
 				return 1
 			fi
-			if [ "${_ps[1]:-1}" -eq 0 ]; then
+			_scan_rc="${_ps[1]:-2}"
+			if [ "$_scan_rc" -eq 0 ]; then
 				DIE "Refusing initramfs archive with '..' path traversal"
+			elif [ "$_scan_rc" -ne 1 ]; then
+				WARN "Failed to scan decompressed initramfs archive for '..' path traversal (scanner rc=$_scan_rc)"
+				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
+				return 1
 			fi
 			;;
 		28b5*)
@@ -222,8 +252,13 @@ unpack_first_segment() {
 				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
 				return 1
 			fi
-			if [ "${_ps[1]:-1}" -eq 0 ]; then
+			_scan_rc="${_ps[1]:-2}"
+			if [ "$_scan_rc" -eq 0 ]; then
 				DIE "Refusing initramfs archive with '..' path traversal"
+			elif [ "$_scan_rc" -ne 1 ]; then
+				WARN "Failed to scan decompressed initramfs archive for '..' path traversal (scanner rc=$_scan_rc)"
+				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
+				return 1
 			fi
 			;;
 		esac
