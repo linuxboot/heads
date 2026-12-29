@@ -1162,6 +1162,9 @@ reset_tpm() {
 				# secret and seals nothing of its own. GPG card needs USB to be
 				# enabled first.
 				STATUS "Preparing USB and GPG signing key access for /boot signing"
+				# A new TPM reset re-signs /boot, so a stale signature refusal from a
+				# prior reseal must not suppress the missing-key recovery menu here.
+				RESEAL_SIGNATURE_REFUSED="n"
 				enable_usb
 				if wait_for_gpg_card; then
 					STATUS_OK "USB initialized and GPG card is accessible for /boot signing"
