@@ -39,6 +39,15 @@ modules are copied with `strip --strip-unneeded --preserve-dates`; for
 relocatable kernel modules this removes symbol information that is not needed
 for loading while retaining relocation and loader metadata.
 
+Talos-2 was the only board config with `CONFIG_MODULE_SIG=y`, and nothing
+enforced the signatures (`CONFIG_MODULE_SIG_FORCE` unset, no lockdown LSM, no
+`module.sig_enforce`; the shipped modules are copied and stripped unsigned
+and load through busybox `insmod`).  The kernel autogenerates the signing
+certificate per build directory with random key material and a
+generation-time `notBefore`, which varied the embedded certificate,
+`vmlinux`, and `zImage.bundled` on every build.  `config/linux-talos-2.config`
+now disables module signing, matching every other board config.
+
 ## Prefix normalization
 
 Most autotools-based modules use `--prefix "/"` or `--prefix ""` combined
@@ -127,6 +136,12 @@ hashes and sizes are refreshed on every rebuild, not just cold builds.  The
 `do-cpio` macro uses `cmp --quiet` to short-circuit identical output, avoiding
 unnecessary rewrites.
 
+The Talos-2 `.tgz` update package (`targets/ppc_tgz.mk`) packages its members
+with `TAR_OPTIONS=` and `GZIP=` cleared, `tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u=rw,go=r` piped through
+`gzip -n`, and the stream written to `.tmp` then renamed.  This is consistent with the already-normalized
+x86 ZIP update package flow, which strips uid/gid, pins the mtime, and sets
+mode 644.
+
 ## Tarball downloads
 
 `bin/fetch_source_archive.sh` uses `--timeout=30 --tries=3 -4` (IPv4
@@ -139,6 +154,9 @@ fetch_source_archive.sh.
 
 ### Prerequisites
 - Same git commit on both CI and local (different commits normally produce different ROMs — see below)
+- For a local-vs-CI comparison, use the same checkout path.  `docker_repro.sh` mounts the host working directory at the same absolute path inside the container, and CI builds from a fixed `~/heads` checkout
+- For a local-vs-CI comparison, the output of `git describe --abbrev=7 --tags --dirty` must match on both sides.  It sets `HEADS_GIT_VERSION`, which is used in artifact names, so a tag mismatch changes the `.tgz` digest even when the contents match.
+- For a local-vs-CI comparison, effective build metadata must match on both sides. A shallow clone can produce a different `DATE` (board config last-change timestamp) than a full-history clone, which changes the packaged `hashes.txt` header and `.tgz` digest; `SOURCE_DATE_EPOCH` overrides only the shallow-clone fallback, not a timestamp derived from full board history.
 - For a same-CI-image comparison, use the default canonical `docker_repro.sh` path and verify that its resolved digest matches `.circleci/config.yml`.  Pin sources are the `DOCKER_REPRO_DIGEST` environment value when set, otherwise `docker/DOCKER_REPRO_DIGEST`.  A fork/noncanonical repository override can skip the CI cross-check and is not a same-CI-image comparison
 - For a same-commit comparison, avoid changes that affect build metadata.  The build's `git diff` check misses staged-only and untracked changes; `git describe --dirty` detects staged tracked changes but not untracked files, so neither path is a complete cleanliness test
 - Download CI `hashes.txt` from CircleCI artifacts for the same commit (see
@@ -240,6 +258,35 @@ diff <(grep '^[0-9a-f]\{64\}' /tmp/ci-hashes.txt | sort) \
 Zero output = the recorded hash and path entries match.  This is meaningful
 only when both manifests were populated by comparable build invocations; see
 [build-freshness.md](build-freshness.md) if a manifest contains only its header.
+
+For `UNTESTED_talos-2`, the same-commit verification compares the build output
+report's ROM, bootblock, `zImage.bundled`, and `.tgz` digests between a local
+container build and CI from the same checkout path (see Prerequisites).  The
+report is printed on every default build, but it only re-hashes whatever
+artifacts that build produced; an unchanged incremental build can reuse the
+existing kernel and `.tgz` without rebuilding them.  Comparing consecutive
+reports therefore does not establish reproducibility.  Require clean,
+independent builds under the documented matching conditions before comparing
+reports. For `UNTESTED_talos-2`, remove both shared module outputs and the board output
+directory before rebuilding. `make BOARD=UNTESTED_talos-2 real.clean` removes
+shared module build dirs and `install/*` (see [modules.md](modules.md#maintenance-targets)),
+but it leaves the board output directory in place. The board directory can keep
+`zImage.bundled` and other board-specific artifacts that a later build may reuse
+when inputs are unchanged. For example:
+
+```bash
+make BOARD=UNTESTED_talos-2 real.clean
+rm -rf build/ppc64/UNTESTED_talos-2
+```
+
+Then rebuild from the same checkout. Treat a report that merely re-hashes
+existing artifacts as reporting, not reproducing.
+
+Local clean is not enough for a CI comparison. The Talos CI job restores
+`build/ppc64` and refreshes build stamps before running `make`, so a cached CI
+build can reuse earlier outputs. Force a Talos CI cache miss before comparing
+reports, for example by bumping `CACHE_VERSION` in `.circleci/config.yml` or by
+using a fresh cache key context.
 
 ### Different commits: embedded metadata changes
 
