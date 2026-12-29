@@ -667,8 +667,7 @@ normalize_boot_option_for_cmp() {
 		case "$field" in
 			append\ *)
 				rest=${field#append }
-				rest=$(printf '%s\n' "$rest" | sed "s/'\([^']*\)'/\1/g")
-				rest=$(printf '%s\n' "$rest" | sed 's/"\([^"]*\)"/\1/g')
+				rest=$(_strip_cmdline_quote_delimiters "$rest")
 				field="append $rest"
 				;;
 			module\ *)
@@ -678,8 +677,7 @@ normalize_boot_option_for_cmp() {
 					field="module $path"
 				else
 					params=${rest#* }
-					params=$(printf '%s\n' "$params" | sed "s/'\([^']*\)'/\1/g")
-					params=$(printf '%s\n' "$params" | sed 's/"\([^"]*\)"/\1/g')
+					params=$(_strip_cmdline_quote_delimiters "$params")
 					field="module $path $params"
 				fi
 				;;
