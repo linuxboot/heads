@@ -261,9 +261,14 @@ only when both manifests were populated by comparable build invocations; see
 
 For `UNTESTED_talos-2`, the same-commit verification compares the build output
 report's ROM, bootblock, `zImage.bundled`, and `.tgz` digests between a local
-container build and CI from the same checkout path (see Prerequisites).  The report prints on every default build, including an
-unchanged incremental build, so consecutive builds can be compared from the
-printed report.
+container build and CI from the same checkout path (see Prerequisites).  The
+report is printed on every default build, but it only re-hashes whatever
+artifacts that build produced; an unchanged incremental build can reuse the
+existing kernel and `.tgz` without rebuilding them.  Comparing consecutive
+reports therefore does not establish reproducibility.  Require clean,
+independent builds (for example, after `make clean`) under the documented
+matching conditions before comparing reports, and treat a report that merely
+re-hashes existing artifacts as reporting, not reproducing.
 
 ### Different commits: embedded metadata changes
 
