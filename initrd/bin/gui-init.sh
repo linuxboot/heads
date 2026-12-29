@@ -410,7 +410,7 @@ update_hotp() {
 		return
 	fi
 
-	local hotp_token_info hotp_exit attempt
+	local hotp_token_info
 
 	if [ "$CONFIG_TPM" != "y" ] && ! grep -q /boot /proc/mounts; then
 		# A /boot entry can exist without being mounted (for example
@@ -463,6 +463,23 @@ update_hotp() {
 		return
 	fi
 
+	check_hotp_code "$HOTP"
+}
+
+# Verify the HOTP code passed in $1, which update_hotp obtained from the
+# single unseal of this check cycle. The retry option below re-enters this
+# function with the same code instead of re-running the unseal: unseal-hotp.sh
+# increments the stored counter before the caller ever checks the code, so a
+# re-unseal per retry would advance the stored counter without a matching
+# dongle advance and desynchronize the pair (issue #2286).
+check_hotp_code() {
+	TRACE_FUNC
+	local hotp_exit attempt
+
+	# On a retry entry HOTP holds the "Error checking code" status string;
+	# restore the code so the loop below verifies it instead.
+	HOTP="$1"
+
 	# Try HOTP check up to 3 times.
 	# Retries handle transient USB/timing failures; a definitive code mismatch
 	# (exit 4 or 7) breaks immediately since the same code won't verify again.
@@ -489,8 +506,16 @@ update_hotp() {
 			BG_COLOR_MAIN_MENU="warning"
 			break
 			;;
+		8) # ambiguous delivery: dongle may have accepted the code and advanced its counter
+			DEBUG "HOTP check exit 8 (ambiguous delivery) on attempt $attempt/3; not resubmitting same code"
+			HOTP="Ambiguous delivery, reconnect $DONGLE_BRAND and refresh"
+			BG_COLOR_MAIN_MENU="warning"
+			break
+			;;
 		*)
-			# Transient error (USB glitch etc.) — retry if attempts remain
+			# Transient error (USB glitch etc.) treated as definite pre-delivery failure.
+			# Exit 8 is handled above as ambiguous delivery and must not resubmit the same code.
+			DEBUG "HOTP check exit $hotp_exit (definite pre-delivery/transient) on attempt $attempt/3"
 			if [ "$attempt" -lt 3 ]; then
 				WARN "HOTP check failed (attempt $attempt/3), retrying"
 			else
@@ -580,8 +605,26 @@ update_hotp() {
 			recovery "User requested recovery shell"
 			;;
 		esac
+	elif [[ "$HOTP" = "Ambiguous delivery"* ]]; then
+		INTEGRITY_GATE_REQUIRED="y"
+		DEBUG "HOTP ambiguous delivery path: guiding user to reconnect and refresh without resubmitting same code"
+		STATUS "HOTP verification response was ambiguous - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
+		show_totp_until_esc
+		whiptail_warning --title "HOTP Verification Ambiguous" \
+			--menu "The $DONGLE_BRAND response was lost during verification.\n\nThe dongle may have already accepted the code, so this code will not be retried.\n\nReconnect your $DONGLE_BRAND, then select Refresh TOTP/HOTP from the main menu to check the current status." 0 80 2 \
+			'i' ' Return to main menu (refresh HOTP there)' \
+			'x' ' Exit to recovery shell' \
+			2>/tmp/whiptail || recovery "GUI menu failed"
+		option=$(cat /tmp/whiptail)
+		case "$option" in
+		i) ;; # new check cycle via main menu Refresh; do not resubmit this code
+		x)
+			recovery "User requested recovery shell"
+			;;
+		esac
 	elif [[ "$HOTP" = "Error checking code"* ]]; then
 		INTEGRITY_GATE_REQUIRED="y"
+		DEBUG "HOTP definite pre-delivery failure path: allowing same-code retry"
 		STATUS "HOTP verification failed after 3 retries - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
 		show_totp_until_esc
 		whiptail_warning --title "HOTP Verification Failed" \
@@ -591,7 +634,15 @@ update_hotp() {
 			2>/tmp/whiptail || recovery "GUI menu failed"
 		option=$(cat /tmp/whiptail)
 		case "$option" in
-		r) update_hotp ;;
+		r)
+			# Re-run only the code check with the code computed by
+			# the initial unseal; never re-run unseal-hotp.sh within
+			# one check cycle, or the stored counter advances without
+			# a matching dongle advance (issue #2286).
+			# Safe here because this path is reached only for definite
+			# pre-delivery failures (not ambiguous delivery, exit 8).
+			check_hotp_code "$1"
+			;;
 		i) INTEGRITY_GATE_REQUIRED="n" ;;
 		esac
 	else
