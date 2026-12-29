@@ -267,10 +267,22 @@ artifacts that build produced; an unchanged incremental build can reuse the
 existing kernel and `.tgz` without rebuilding them.  Comparing consecutive
 reports therefore does not establish reproducibility.  Require clean,
 independent builds under the documented matching conditions before comparing
-reports. For `UNTESTED_talos-2`, remove the board and coreboot build outputs
-before rebuilding (for example, `rm -rf build/ppc64/UNTESTED_talos-2
-build/ppc64/coreboot-talos_2`), then rebuild from the same checkout. Treat a
-report that merely re-hashes existing artifacts as reporting, not reproducing.
+reports. For `UNTESTED_talos-2`, remove the board and coreboot build outputs,
+the shared Linux kernel build outputs, and other shared module outputs before
+rebuilding. For example:
+
+```bash
+rm -rf build/ppc64/UNTESTED_talos-2 \
+  build/ppc64/coreboot-talos_2 \
+  build/ppc64/linux-6.6.16
+```
+
+For a complete clean that also removes other shared module build dirs and
+`install/*`, use `make BOARD=UNTESTED_talos-2 real.clean` (see
+[modules.md](modules.md#maintenance-targets) and the "prove reproducibility is
+broken" row in [modules.md](modules.md#rebuild-helpers)). Then rebuild from the
+same checkout. Treat a report that merely re-hashes existing artifacts as
+reporting, not reproducing.
 
 ### Different commits: embedded metadata changes
 
