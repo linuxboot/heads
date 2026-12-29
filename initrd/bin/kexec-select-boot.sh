@@ -654,7 +654,11 @@ default_select() {
 	# Check to see if entries have changed - useful for detecting grub update
 	expectedoption=$(cat $TMP_DEFAULT_FILE)
 	option=$(head -n $default_index $TMP_MENU_FILE | tail -1)
-	if [ "$option" != "$expectedoption" ]; then
+	# Normalize GRUB single-quote wrappers for legacy saved defaults that
+	# predate quote stripping in parse-boot.sh.
+	expectedcmp=$(printf '%s\n' "$expectedoption" | sed "s/'\([^']*\)'/\1/g")
+	optioncmp=$(printf '%s\n' "$option" | sed "s/'\([^']*\)'/\1/g")
+	if [ "$optioncmp" != "$expectedcmp" ]; then
 		if [ "$gui_menu" = "y" ]; then
 			# `|| true`: a dismissed dialog (Esc -> non-zero) must not abort the
 			# script under `set -e`, or the caller would land in a recovery shell.

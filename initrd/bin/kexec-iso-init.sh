@@ -1094,9 +1094,19 @@ _expand_iso_param_vars() {
 					;;
 			esac
 		fi
-		_ch=${_rest:0:1}
-		_out="${_out}${_ch}"
-		_rest=${_rest#?}
+		# Consume literal span up to next '$' in one operation.
+		_pref=${_rest%%"${_dlr}"*}
+		if [ "$_pref" = "$_rest" ]; then
+			_out="${_out}${_rest}"
+			_rest=""
+		elif [ -n "$_pref" ]; then
+			_out="${_out}${_pref}"
+			_rest=${_rest#"$_pref"}
+		else
+			# Current char is '$' but no known var matched; consume one char.
+			_out="${_out}${_rest:0:1}"
+			_rest=${_rest#?}
+		fi
 	done
 	printf '%s\n' "$_out"
 }

@@ -7,9 +7,10 @@ Each distro uses a different initramfs framework to locate and
 loopback-mount the ISO file.  Heads injects universal fallback
 parameters that cover all common frameworks.
 
-Boot is gated on ISO signature verification (detached `.sig` or
-`.asc` files).  Under Restricted Boot (`CONFIG_RESTRICTED_BOOT=y`)
-unsigned ISOs are refused instead of prompted.
+ISO boot uses detached signature verification (`.sig` or `.asc` files).
+Under Restricted Boot (`CONFIG_RESTRICTED_BOOT=y`) unsigned ISOs are
+refused. When Restricted Boot is disabled, a user may confirm the
+warning and boot an unsigned ISO without signature verification.
 
 ## Initramfs frameworks
 

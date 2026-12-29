@@ -96,7 +96,5 @@
 +		}
 +
  		memset(file_header, 0, sizeof(*file_header));
-		file_header->mtime = make_me->mtime;
-		file_header->name = make_me->name;
  		file_header->mtime = make_me->mtime;
  		file_header->name = make_me->name;

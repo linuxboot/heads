@@ -97,10 +97,18 @@ cpio_stream_has_dotdot() {
 				got++
 				if (got==need) { got=0; need=filesize+al4(filesize); st="DATA"; if (need==0) { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0 } }
 			} else if (st=="DATA") {
-				got++
-				if (got==need) { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0 }
+				remain = need - got
+				avail = n - i + 1
+				if (avail >= remain) {
+					i += remain - 1
+					st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0
+				} else {
+					got += avail
+					next
+				}
 			} else if (st=="DRAIN") {
 				# consume remaining bytes to avoid SIGPIPE
+				next
 			}
 		}
 	}
