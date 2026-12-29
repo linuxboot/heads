@@ -405,7 +405,7 @@ parse_option() {
 				initrd=$(printf '%s\n' "$option" | cut -d\| -f5 | sed 's/^module //')
 				initrd="${initrd%% *}"
 				# Kernel params are after the vmlinuz path in field4.
-				params=$(_squeeze_spaces "$(printf '%s\n' "$field4" | sed 's/^module //' | cut -d' ' -f2-)")
+				params=$(_squeeze_spaces "$(printf '%s\n' "$field4" | sed 's/^module //' | cut -d' ' -f2- | sed "s/'\\([^']*\\)'/\\1/g")")
 			else
 				# Non-Xen multiboot: field4 is the initramfs path.
 				initrd="${field4#module }"
