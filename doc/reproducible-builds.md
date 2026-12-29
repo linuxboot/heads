@@ -266,9 +266,11 @@ report is printed on every default build, but it only re-hashes whatever
 artifacts that build produced; an unchanged incremental build can reuse the
 existing kernel and `.tgz` without rebuilding them.  Comparing consecutive
 reports therefore does not establish reproducibility.  Require clean,
-independent builds (for example, after `make clean`) under the documented
-matching conditions before comparing reports, and treat a report that merely
-re-hashes existing artifacts as reporting, not reproducing.
+independent builds under the documented matching conditions before comparing
+reports. For `UNTESTED_talos-2`, remove the board and coreboot build outputs
+before rebuilding (for example, `rm -rf build/ppc64/UNTESTED_talos-2
+build/ppc64/coreboot-talos_2`), then rebuild from the same checkout. Treat a
+report that merely re-hashes existing artifacts as reporting, not reproducing.
 
 ### Different commits: embedded metadata changes
 
