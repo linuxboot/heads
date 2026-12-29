@@ -506,8 +506,16 @@ check_hotp_code() {
 			BG_COLOR_MAIN_MENU="warning"
 			break
 			;;
+		8) # ambiguous delivery: dongle may have accepted the code and advanced its counter
+			DEBUG "HOTP check exit 8 (ambiguous delivery) on attempt $attempt/3; not resubmitting same code"
+			HOTP="Ambiguous delivery, reconnect $DONGLE_BRAND and refresh"
+			BG_COLOR_MAIN_MENU="warning"
+			break
+			;;
 		*)
-			# Transient error (USB glitch etc.) — retry if attempts remain
+			# Transient error (USB glitch etc.) treated as definite pre-delivery failure.
+			# Exit 8 is handled above as ambiguous delivery and must not resubmit the same code.
+			DEBUG "HOTP check exit $hotp_exit (definite pre-delivery/transient) on attempt $attempt/3"
 			if [ "$attempt" -lt 3 ]; then
 				WARN "HOTP check failed (attempt $attempt/3), retrying"
 			else
@@ -597,8 +605,26 @@ check_hotp_code() {
 			recovery "User requested recovery shell"
 			;;
 		esac
+	elif [[ "$HOTP" = "Ambiguous delivery"* ]]; then
+		INTEGRITY_GATE_REQUIRED="y"
+		DEBUG "HOTP ambiguous delivery path: guiding user to reconnect and refresh without resubmitting same code"
+		STATUS "HOTP verification response was ambiguous - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
+		show_totp_until_esc
+		whiptail_warning --title "HOTP Verification Ambiguous" \
+			--menu "The $DONGLE_BRAND response was lost during verification.\n\nThe dongle may have already accepted the code, so this code will not be retried.\n\nReconnect your $DONGLE_BRAND, then select Refresh TOTP/HOTP from the main menu to check the current status." 0 80 2 \
+			'i' ' Return to main menu (refresh HOTP there)' \
+			'x' ' Exit to recovery shell' \
+			2>/tmp/whiptail || recovery "GUI menu failed"
+		option=$(cat /tmp/whiptail)
+		case "$option" in
+		i) ;; # new check cycle via main menu Refresh; do not resubmit this code
+		x)
+			recovery "User requested recovery shell"
+			;;
+		esac
 	elif [[ "$HOTP" = "Error checking code"* ]]; then
 		INTEGRITY_GATE_REQUIRED="y"
+		DEBUG "HOTP definite pre-delivery failure path: allowing same-code retry"
 		STATUS "HOTP verification failed after 3 retries - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
 		show_totp_until_esc
 		whiptail_warning --title "HOTP Verification Failed" \
@@ -613,6 +639,8 @@ check_hotp_code() {
 			# the initial unseal; never re-run unseal-hotp.sh within
 			# one check cycle, or the stored counter advances without
 			# a matching dongle advance (issue #2286).
+			# Safe here because this path is reached only for definite
+			# pre-delivery failures (not ambiguous delivery, exit 8).
 			check_hotp_code "$1"
 			;;
 		i) INTEGRITY_GATE_REQUIRED="n" ;;
