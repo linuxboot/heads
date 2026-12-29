@@ -35,22 +35,58 @@
  	}
  	archive_handle->offset += namesize;
  
-@@ -119,7 +120,13 @@
+@@ -119,7 +120,49 @@
  	}
  	file_header->device = makedev(major, minor);
  
 -	if (archive_handle->filter(archive_handle) == EXIT_SUCCESS) {
-+	if (S_ISLNK(file_header->mode)
-+	 && (file_header->link_target[0] == '/'
-+	  || strstr(file_header->link_target, "..") != NULL)) {
-+		file_header->name[0] = '\0';
++	if (S_ISLNK(file_header->mode)) {
++		const char *lt = file_header->link_target;
++		int bad_link = (lt[0] == '/');
++		if (!bad_link) {
++			size_t base_len;
++			char *slash = strrchr(file_header->name, '/');
++			size_t i, start;
++			int depth = 0;
++			base_len = slash ? (size_t)(slash - file_header->name) : 0;
++			i = 0;
++			while (i < base_len && !bad_link) {
++				start = i;
++				while (i < base_len && file_header->name[i] != '/') i++;
++				if (i > start) {
++					size_t clen = i - start;
++					if (clen == 2 && file_header->name[start] == '.' && file_header->name[start+1] == '.')
++						{ if (depth == 0) bad_link = 1; else depth--; }
++					else if (!(clen == 1 && file_header->name[start] == '.'))
++						depth++;
++				}
++				i++;
++			}
++			if (!bad_link) {
++				size_t tlen = strlen(lt);
++				i = 0;
++				while (i < tlen && !bad_link) {
++					start = i;
++					while (i < tlen && lt[i] != '/') i++;
++					if (i > start) {
++						size_t clen = i - start;
++						if (clen == 2 && lt[start] == '.' && lt[start+1] == '.')
++							{ if (depth == 0) bad_link = 1; else depth--; }
++						else if (!(clen == 1 && lt[start] == '.'))
++							depth++;
++					}
++					i++;
++				}
++			}
++		}
++		if (bad_link) file_header->name[0] = '\0';
 +	}
 +	if (file_header->name[0] != '\0'
 +	 && archive_handle->filter(archive_handle) == EXIT_SUCCESS) {
  		archive_handle->action_data(archive_handle);
  //TODO: run "echo /etc/hosts | cpio -pv /tmp" twice. On 2nd run:
  //cpio: etc/hosts not created: newer or same age file exists
-@@ -149,6 +154,11 @@
+@@ -149,6 +162,11 @@
  
  		archive_handle->cpio__hardlinks_to_create = make_me->next;
  
@@ -60,5 +96,7 @@
 +		}
 +
  		memset(file_header, 0, sizeof(*file_header));
+		file_header->mtime = make_me->mtime;
+		file_header->name = make_me->name;
  		file_header->mtime = make_me->mtime;
  		file_header->name = make_me->name;
