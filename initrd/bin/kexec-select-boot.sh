@@ -269,10 +269,18 @@ confirm_menu_option() {
 			_final_cmdline=$(_build_final_cmdline "$params" "$add" "$CONFIG_BOOT_KERNEL_REMOVE" "$CONFIG_BOOT_KERNEL_ADD")
 			STATUS "    Final kernel cmdline: $_final_cmdline"
 
-			if [ "$edited" = "y" ]; then
-				INPUT "Boot (Y), edit again (e), back to menu (b) [Y/e/b]:" -n 1 option_confirm
+			if [ "$CONFIG_RESTRICTED_BOOT" = "y" ]; then
+				if [ "$edited" = "y" ]; then
+					INPUT "Boot (Y), back to menu (b) [Y/b]:" -n 1 option_confirm
+				else
+					INPUT "Boot (Y), make default (d), back to menu (b) [Y/d/b]:" -n 1 option_confirm
+				fi
 			else
-				INPUT "Boot (Y), make default (d), edit (e), back to menu (b) [Y/d/e/b]:" -n 1 option_confirm
+				if [ "$edited" = "y" ]; then
+					INPUT "Boot (Y), edit again (e), back to menu (b) [Y/e/b]:" -n 1 option_confirm
+				else
+					INPUT "Boot (Y), make default (d), edit (e), back to menu (b) [Y/d/e/b]:" -n 1 option_confirm
+				fi
 			fi
 			[ -z "$option_confirm" ] && option_confirm="y"
 
@@ -285,7 +293,13 @@ confirm_menu_option() {
 					fi
 					option_confirm="d"; return 0 ;;
 				b|B) option_confirm="b"; return 0 ;;
-				e|E) edit_boot_entry || true; continue ;;
+				e|E)
+					if [ "$CONFIG_RESTRICTED_BOOT" = "y" ]; then
+						WARN "Restricted Boot: boot entry editing is disabled"
+						DEBUG "Ignoring denied edit request (restricted boot policy)"
+						continue
+					fi
+					edit_boot_entry || true; continue ;;
 				*) continue ;;
 			esac
 		done
@@ -371,29 +385,29 @@ parse_option() {
 	#
 	# For display purposes, "kernel" is always the Linux kernel path
 	# (for Xen entries, extracted from field4, not the hypervisor in field3).
-	name=$(echo $option | cut -d\| -f1)
-	kexectype=$(echo $option | cut -d\| -f2)
-	field4=$(echo $option | cut -d\| -f4)
+	name=$(printf '%s\n' "$option" | cut -d\| -f1)
+	kexectype=$(printf '%s\n' "$option" | cut -d\| -f2)
+	field4=$(printf '%s\n' "$option" | cut -d\| -f4)
 
 	if [ "$kexectype" = "xen" ]; then
 		# Xen multiboot: hypervisor at field3 (ignored), kernel at field4.
 		# Extract the vmlinuz path, stripping "module " prefix and kernel params.
 		kernel=$(echo "$field4" | sed 's/^module //' | cut -d' ' -f1 | sed 's|^/*||')
 	else
-		kernel=$(echo $option | cut -d\| -f3 | sed 's/^kernel //')
+		kernel=$(printf '%s\n' "$option" | cut -d\| -f3 | sed 's/^kernel //')
 	fi
 
 	initrd=""; params=""
 	case "$field4" in
-		initrd*) initrd="${field4#initrd }"; params=$(echo $option | cut -d\| -f5 | sed 's/append //' | xargs) ;;
-		append*) params=$(echo "$field4" | sed 's/^append //' | xargs) ;;
+		initrd*) initrd="${field4#initrd }"; params=$(_squeeze_spaces "$(printf '%s\n' "$option" | cut -d\| -f5 | sed 's/append //')") ;;
+		append*) params=$(_squeeze_spaces "$(printf '%s\n' "$field4" | sed 's/^append //')") ;;
 		module*)
 			if [ "$kexectype" = "xen" ]; then
 				# field5 is the initramfs module path (no params).
-				initrd=$(echo $option | cut -d\| -f5 | sed 's/^module //')
+				initrd=$(printf '%s\n' "$option" | cut -d\| -f5 | sed 's/^module //')
 				initrd="${initrd%% *}"
 				# Kernel params are after the vmlinuz path in field4.
-				params=$(echo "$field4" | sed 's/^module //' | cut -d' ' -f2- | xargs)
+				params=$(_squeeze_spaces "$(printf '%s\n' "$field4" | sed 's/^module //' | cut -d' ' -f2- | sed "s/'\\([^']*\\)'/\\1/g")")
 			else
 				# Non-Xen multiboot: field4 is the initramfs path.
 				initrd="${field4#module }"
@@ -564,7 +578,7 @@ fmt_display_params() {
 		-e 's|live-media=[^ ]*| |g' \
 		-e 's|  *| |g' \
 		-e 's|^ ||' \
-		-e 's| $||' | xargs
+		-e 's| $||'
 }
 
 # Format kernel/initrd for menu display: "[path | path]"
@@ -632,6 +646,53 @@ save_default_option() {
 	option_confirm="n"
 }
 
+# Normalize quoting in command-line values for default comparison.
+# Keeps boot-file path tokens exact (kernel/initrd/module paths) so different
+# boot files cannot compare equal. Only append values and module kernel-param
+# values are normalized for legacy single-quote and redundant double-quote
+# wrappers.
+normalize_boot_option_for_cmp() {
+	local remaining="$1" field rest path params normalized="" first=1
+	while true; do
+		case "$remaining" in
+			*'|'*)
+				field=${remaining%%|*}
+				remaining=${remaining#*|}
+				;;
+			*)
+				field=$remaining
+				remaining=""
+				;;
+		esac
+		case "$field" in
+			append\ *)
+				rest=${field#append }
+				rest=$(_strip_cmdline_quote_delimiters "$rest")
+				field="append $rest"
+				;;
+			module\ *)
+				rest=${field#module }
+				path=${rest%% *}
+				if [ "$path" = "$rest" ]; then
+					field="module $path"
+				else
+					params=${rest#* }
+					params=$(_strip_cmdline_quote_delimiters "$params")
+					field="module $path $params"
+				fi
+				;;
+		esac
+		if [ "$first" -eq 1 ]; then
+			normalized="$field"
+			first=0
+		else
+			normalized="$normalized|$field"
+		fi
+		[ -z "$remaining" ] && break
+	done
+	printf '%s\n' "$normalized"
+}
+
 # Boot the saved default entry after verifying its manifest hashes match the files.
 default_select() {
 	# Attempt boot with expected parameters
@@ -642,7 +703,12 @@ default_select() {
 	# Check to see if entries have changed - useful for detecting grub update
 	expectedoption=$(cat $TMP_DEFAULT_FILE)
 	option=$(head -n $default_index $TMP_MENU_FILE | tail -1)
-	if [ "$option" != "$expectedoption" ]; then
+	# Normalize legacy quoting in command-line values only. Keep boot-file
+	# path tokens (kernel/initrd/module paths) exact so different files cannot
+	# compare equal.
+	expectedcmp=$(normalize_boot_option_for_cmp "$expectedoption")
+	optioncmp=$(normalize_boot_option_for_cmp "$option")
+	if [ "$optioncmp" != "$expectedcmp" ]; then
 		if [ "$gui_menu" = "y" ]; then
 			# `|| true`: a dismissed dialog (Esc -> non-zero) must not abort the
 			# script under `set -e`, or the caller would land in a recovery shell.

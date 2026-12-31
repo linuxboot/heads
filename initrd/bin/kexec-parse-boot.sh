@@ -81,7 +81,7 @@ check_path() {
 echo_entry() {
 	if [ -z "$kernel" ]; then return 0; fi
 
-	fix_path $kernel
+	fix_path "$kernel"
 	if ! check_path "$path" 2>/dev/null; then
 		# Keep entries with unresolved GRUB variables (e.g. ${iso_path})
 		# since they may resolve at kexec time. Skip genuinely missing files.
@@ -96,7 +96,7 @@ echo_entry() {
 		elf)
 			if [ -n "$initrd" ]; then
 				for init in $(echo $initrd | tr ',' ' '); do
-					fix_path $init
+					fix_path "$init"
 					check_path "$path" 2>/dev/null || {
 						echo "$path" | grep -qE '\$\{?[a-zA-Z_][a-zA-Z0-9_]*\}?' || return
 					}
@@ -116,25 +116,27 @@ echo_entry() {
 	esac
 
 	# entry is logged at LOG level via DO_WITH_DEBUG's stdout capture.
-	# eval expands any remaining GRUB ${} references into empty strings
-	# before writing the entry  --  Heads does not resolve GRUB variables;
+	# Remaining GRUB ${} references become empty strings before writing
+	# the entry  --  Heads does not resolve GRUB variables;
 	# layer 2 loopback.cfg falls through to universal ADD params when
 	# var references are present.
-	echo $(eval "echo \"$entry\"")
+	strip_boot_entry_vars "$entry"
 }
 
 search_entry() {
-	case $line in
+	local trimline
+	trimline=$(_squeeze_spaces "$line")
+	case $trimline in
 		menuentry* | MENUENTRY*)
 			state="grub"
 			reset_entry
-			name=$(echo $line | tr "'" "\"" | cut -d\" -f 2)
+			name=$(printf '%s\n' "$trimline" | tr "'" "\"" | cut -d\" -f 2)
 			;;
 
 		label* | LABEL*)
 			state="syslinux"
 			reset_entry
-			name=$(echo $line | cut -c6-)
+			name=$(printf '%s\n' "$trimline" | cut -c6-)
 			;;
 	esac
 }
@@ -146,9 +148,9 @@ grub_entry() {
 		return
 	fi
 
-	trimcmd=$(echo $line | tr '\t ' ' ' | tr -s ' ')
-	cmd=$(echo "$trimcmd" | sed 's/^[[:space:]]*//' | cut -d\  -f1)
-	val=$(echo "$trimcmd" | sed 's/^[[:space:]]*//' | cut -d\  -f2-)
+	trimcmd=$(_squeeze_spaces "$line")
+	cmd=$(printf '%s\n' "$trimcmd" | cut -d\  -f1)
+	val=$(printf '%s\n' "$trimcmd" | cut -d\  -f2-)
 	case $cmd in
 		multiboot*)
 			kexectype="xen"
@@ -157,17 +159,22 @@ grub_entry() {
 			;;
 		module*)
 			case $val in
-				--nounzip*) val=$(echo $val | cut -d\  -f2-) ;;
+				--nounzip*) val=$(printf '%s\n' "$val" | cut -d\  -f2-) ;;
 			esac
-			fix_path $val
+			fix_path "$val"
 			modules="$modules|module $path"
 			;;
 		linux*)
 			DEBUG "parse-boot: linux line: $trimcmd"
-			kernel=$(echo $trimcmd | sed "s/([^)]*)//g" | cut -d\  -f2)
-			append=$(echo $trimcmd | cut -d\  -f3-)
+			kernel=$(printf '%s\n' "$trimcmd" | sed "s/([^)]*)//g" | cut -d\  -f2)
+			append=$(printf '%s\n' "$trimcmd" | cut -d\  -f3-)
 			# Strip GRUB bootloader marker "---" used as append/initrd separator
-			append=$(echo "$append" | sed 's|[[:space:]]*---[[:space:]]*| |g' | sed 's|^ ||;s| $||')
+			append=$(printf '%s\n' "$append" | sed 's|[[:space:]]*---[[:space:]]*| |g' | sed 's|^ ||;s| $||')
+			# Strip GRUB single-quote value wrappers (param='val' -> param=val).
+			# WHY: GRUB quotes values with single quotes; strip_boot_entry_vars
+			# removes $vars but leaves quotes, so a retained ' breaks --append.
+			# Paired quotes only, no eval; unpaired quotes are left unchanged.
+			append=$(printf '%s\n' "$append" | sed "s/'\([^']*\)'/\1/g")
 			;;
 		initrd*)
 			initrd="$(echo "$val" | sed "s/([^)]*)//g")"
@@ -210,7 +217,7 @@ syslinux_multiboot_append() {
 		if [ -z "$kernel" ]; then
 			kernel="$line"
 		else
-			fix_path $line
+			fix_path "$line"
 			modules="$modules|module $path"
 		fi
 	done << EOF
@@ -231,14 +238,14 @@ syslinux_entry() {
 			;;
 	esac
 
-	trimcmd=$(echo $line | tr '\t ' ' ' | tr -s ' ')
-	cmd=$(echo "$trimcmd" | sed 's/^[[:space:]]*//' | cut -d\  -f1)
-	val=$(echo "$trimcmd" | sed 's/^[[:space:]]*//' | cut -d\  -f2-)
+	trimcmd=$(_squeeze_spaces "$line")
+	cmd=$(printf '%s\n' "$trimcmd" | cut -d\  -f1)
+	val=$(printf '%s\n' "$trimcmd" | cut -d\  -f2-)
 	case $trimcmd in
 		menu* | MENU* )
-			cmd2=$(echo $trimcmd | cut -d \  -f2)
+			cmd2=$(printf '%s\n' "$trimcmd" | cut -d \  -f2)
 			if [ "$cmd2" = "label" -o "$cmd2" = "LABEL" ]; then
-				name=$(echo $trimcmd | cut -c11- | tr -d '^')
+				name=$(printf '%s\n' "$trimcmd" | cut -c11- | tr -d '^')
 			fi
 			;;
 		linux* | LINUX* | kernel* | KERNEL* )
