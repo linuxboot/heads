@@ -648,16 +648,6 @@ check_hotp_code() {
 				BG_COLOR_MAIN_MENU="warning"
 			fi
 			;;
-		*) # definitive or unknown nonzero exit: do not retry the same code
-			DEBUG "HOTP check exit $hotp_exit (definite pre-delivery/unknown) on attempt $attempt/3"
-			if [ "$attempt" -lt 3 ]; then
-				WARN "HOTP check failed (attempt $attempt/3, exit $hotp_exit), retrying"
-			else
-				WARN "HOTP check failed after 3 attempts (exit $hotp_exit)"
-				HOTP="Error checking code, Insert $DONGLE_BRAND and retry"
-				BG_COLOR_MAIN_MENU="warning"
-			fi
-			;;
 		*)
 			# Definitive or unknown nonzero exit (wrong PIN, bad params, unsupported command, etc.).
 			# Retrying the same code will not change the result.
