@@ -449,6 +449,17 @@ EOF
 	fi
 }
 
+# Single-shot confirmation of a freshly generated HOTP secret.
+#
+# unseal-hotp.sh increments the stored counter before it returns the code, so
+# the increment is consumed before the check outcome is known.  A failed check
+# can therefore leave the stored counter one ahead of the dongle.  When the
+# failure proves the dongle never advanced, roll the stored counter back so it
+# matches the dongle again.  When the failure is ambiguous (the dongle may
+# have matched and advanced before the error), leave the stored counter alone:
+# rolling it back could leave it one BEHIND the dongle, which the dongle's
+# forward-only look-ahead window cannot recover, while a counter at most one
+# ahead is absorbed by the next successful verification.
 confirm_hotp_generation() {
 	TRACE_FUNC
 	local hotp_check_exit hotp_counter_value hotp_fail_reason
@@ -500,7 +511,6 @@ confirm_hotp_generation() {
 	return 1
 }
 
-
 update_hotp() {
 	TRACE_FUNC
 	HOTP="Unverified"
@@ -509,7 +519,7 @@ update_hotp() {
 		return
 	fi
 
-	local hotp_token_info hotp_exit attempt
+	local hotp_token_info
 
 	if [ "$CONFIG_TPM" != "y" ] && ! grep -q /boot /proc/mounts; then
 		# A /boot entry can exist without being mounted (for example
@@ -567,6 +577,23 @@ update_hotp() {
 		return
 	fi
 
+	check_hotp_code "$HOTP"
+}
+
+# Verify the HOTP code passed in $1, which update_hotp obtained from the
+# single unseal of this check cycle. The retry option below re-enters this
+# function with the same code instead of re-running the unseal: unseal-hotp.sh
+# increments the stored counter before the caller ever checks the code, so a
+# re-unseal per retry would advance the stored counter without a matching
+# dongle advance and desynchronize the pair (issue #2286).
+check_hotp_code() {
+	TRACE_FUNC
+	local hotp_exit attempt
+
+	# On a retry entry HOTP holds the "Error checking code" status string;
+	# restore the code so the loop below verifies it instead.
+	HOTP="$1"
+
 	# Try HOTP check up to 3 times.
 	# Retries handle transient USB/timing failures; a definitive code mismatch
 	# (exit 4 or 7) breaks immediately since the same code won't verify again.
@@ -605,9 +632,24 @@ update_hotp() {
 			BG_COLOR_MAIN_MENU="warning"
 			break
 			;;
-		1 | 3 | 8)
-			# Transient/connection errors: 1 connection error, 3 other tool error,
-			# 8 connection lost. Retry in case of USB/timing glitch.
+		8) # ambiguous delivery: dongle may have accepted the code and advanced its counter
+			DEBUG "HOTP check exit 8 (ambiguous delivery) on attempt $attempt/3; not resubmitting same code"
+			HOTP="Ambiguous delivery, reconnect $DONGLE_BRAND and refresh"
+			BG_COLOR_MAIN_MENU="warning"
+			break
+			;;
+		1 | 3) # transient/connection errors: retry in case of USB/timing glitch
+			DEBUG "HOTP check exit $hotp_exit (transient) on attempt $attempt/3"
+			if [ "$attempt" -lt 3 ]; then
+				WARN "HOTP check failed (attempt $attempt/3, exit $hotp_exit), retrying"
+			else
+				WARN "HOTP check failed after 3 attempts (exit $hotp_exit)"
+				HOTP="Error checking code, Insert $DONGLE_BRAND and retry"
+				BG_COLOR_MAIN_MENU="warning"
+			fi
+			;;
+		*) # definitive or unknown nonzero exit: do not retry the same code
+			DEBUG "HOTP check exit $hotp_exit (definite pre-delivery/unknown) on attempt $attempt/3"
 			if [ "$attempt" -lt 3 ]; then
 				WARN "HOTP check failed (attempt $attempt/3, exit $hotp_exit), retrying"
 			else
@@ -771,9 +813,27 @@ update_hotp() {
 				;;
 			esac
 		fi
+	elif [[ "$HOTP" = "Ambiguous delivery"* ]]; then
+		INTEGRITY_GATE_REQUIRED="y"
+		DEBUG "HOTP ambiguous delivery path: guiding user to reconnect and refresh without resubmitting same code"
+		STATUS "HOTP verification response was ambiguous - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
+		show_totp_until_esc
+		whiptail_warning --title "HOTP Verification Ambiguous" \
+			--menu "The $DONGLE_BRAND response was lost during verification.\n\nThe dongle may have already accepted the code, so this code will not be retried.\n\nReconnect your $DONGLE_BRAND, then select Refresh TOTP/HOTP from the main menu to check the current status." 0 80 2 \
+			'i' ' Return to main menu (refresh HOTP there)' \
+			'x' ' Exit to recovery shell' \
+			2>/tmp/whiptail || recovery "GUI menu failed"
+		option=$(cat /tmp/whiptail)
+		case "$option" in
+		i) ;; # new check cycle via main menu Refresh; do not resubmit this code
+		x)
+			recovery "User requested recovery shell"
+			;;
+		esac
 	elif [[ "$HOTP" = "Error checking code"* ]]; then
 		INTEGRITY_GATE_REQUIRED="y"
 		if [ "$CONFIG_TPM" = "y" ]; then
+			DEBUG "HOTP definite pre-delivery failure path: allowing same-code retry"
 			STATUS "HOTP verification failed after 3 retries - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
 			show_totp_until_esc
 			whiptail_warning --title "HOTP Verification Failed" \
@@ -783,7 +843,7 @@ update_hotp() {
 				2>/tmp/whiptail || recovery "GUI menu failed"
 			option=$(cat /tmp/whiptail)
 			case "$option" in
-			r) update_hotp ;;
+			r) check_hotp_code "$1" ;;
 			i) INTEGRITY_GATE_REQUIRED="n" ;;
 			esac
 		else
