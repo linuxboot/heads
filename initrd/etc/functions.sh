@@ -2219,7 +2219,10 @@ seal_tpm1_hotp_counter() {
 		DIE "Unable to write hotp counter value to tmp file"
 	fi
 	INFO "TPM: Reading PCR values for HOTP counter sealing policy"
-	read_totp_pcr "$PCR_FILE"
+	if ! read_totp_pcr "$PCR_FILE"; then
+		rm -f "$PCR_FILE" 2>/dev/null
+		DIE "Unable to read TPM PCR values for the HOTP counter; it was not sealed to TPM1 NVRAM. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM in the GUI) and try again."
+	fi
 	if ! tpmr.sh seal "$HOTP_COUNTER_FILE" "$TPM1_NVRAM_SPACE" 0,1,2,3,4,7 "$PCR_FILE" "$TPM_SIZE" ""; then
 		if [ "$seal_nonfatal" = "nonfatal" ]; then
 			local readback_counter readback_file
@@ -2307,8 +2310,7 @@ create_hotp_counter() {
 		TPM2_HOTP_COUNTER_ID=11fe23d
 		LABEL="hotp_counter"
 		PCR_FILE="/tmp/secret/pcrf.bin"
-		# The previous counter allocator could assign the fixed HOTP index
-		# to a rollback counter. Refuse before collecting PCR values or
+		# Preflight the fixed HOTP index before collecting PCR values or
 		# deleting anything. gui-init.sh also preflights this before
 		# seal-totp.sh so TOTP is not resealed when HOTP will be refused.
 		check_hotp_counter_index_safe_for_reseal
@@ -2483,7 +2485,10 @@ increment_hotp_counter() {
 		local TPM2_HOTP_COUNTER_ID PCR_FILE
 		TPM2_HOTP_COUNTER_ID=11fe23d
 		PCR_FILE="/tmp/secret/pcrf.bin"
-		read_totp_pcr "$PCR_FILE"
+		if ! read_totp_pcr "$PCR_FILE"; then
+			rm -f "$PCR_FILE" 2>/dev/null
+			DIE "Unable to read TPM PCR values for the HOTP counter; it was not incremented. Reset the TPM (Options -> TPM/TOTP/HOTP Options -> Reset the TPM) and try again."
+		fi
 		DEBUG "increment_tpm_counter: TPM2 incrementing HOTP counter $TPM2_HOTP_COUNTER_ID"
 		if ! (
 			set -o pipefail
@@ -2753,9 +2758,12 @@ secret_from_rom_hash() {
 
 	INFO "TPM not detected; measuring ROM directly"
 
-	# Read the ROM if we haven't read it yet
+	# Read the ROM if we haven't read it yet. FLASH_READ_NO_RECOVERY makes
+	# flash.sh return nonzero instead of opening the recovery shell; the
+	# touched-but-empty file is removed so a retry re-reads it.
 	if [ ! -f "${ROM_IMAGE}" ]; then
-		flash.sh -r "${ROM_IMAGE}" >/dev/null 2>&1 || return 1
+		FLASH_READ_NO_RECOVERY=1 flash.sh -r "${ROM_IMAGE}" >/dev/null 2>&1 \
+			|| { rm -f "${ROM_IMAGE}"; return 1; }
 	fi
 
 	sha256sum "${ROM_IMAGE}" | cut -f1 -d ' ' | fromhex_plain
