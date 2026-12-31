@@ -185,8 +185,8 @@ unpack_first_segment() {
 	if [ -z "$CPIO_SAFE_FLAG" ]; then
 		case "$magic" in
 		303730373031* | 303730373032*)
-			cpio_stream_has_dotdot <"$unpack_archive"
-			_scan_rc=$?
+			_scan_rc=0
+			cpio_stream_has_dotdot <"$unpack_archive" || _scan_rc=$?
 			if [ "$_scan_rc" -eq 0 ]; then
 				DIE "Refusing initramfs archive with '..' path traversal"
 			elif [ "$_scan_rc" -ne 1 ]; then
