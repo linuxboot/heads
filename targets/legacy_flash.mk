@@ -14,3 +14,9 @@ all: $(board_build)/heads-$(BOARD)-$(HEADS_GIT_VERSION)-top.rom
 $(board_build)/heads-$(BOARD)-$(HEADS_GIT_VERSION)-top.rom: $(board_build)/$(CB_OUTPUT_FILE)
 	$(call do,MV 4MB top ROM,$@, mv $< $@)
 	@sha256sum $@
+
+.PHONY: legacy_flash_manifest
+all: legacy_flash_manifest
+legacy_flash_manifest: $(board_build)/heads-$(BOARD)-$(HEADS_GIT_VERSION)-top.rom
+	@sha256sum "$(<:$(pwd)/%=%)" | tee -a "$(HASHES)"
+	@stat -c "%8s:%n" "$(<:$(pwd)/%=%)" | tee -a "$(SIZES)"
