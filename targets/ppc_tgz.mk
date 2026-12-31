@@ -6,6 +6,12 @@ all: $(board_build)/$(BUNDLED_LINUX)
 $(board_build)/$(BUNDLED_LINUX): $(board_build)/zImage.bundled
 	$(call do-copy,$<,$@)
 
+.PHONY: ppc_tgz_bundled_manifest
+all: ppc_tgz_bundled_manifest
+ppc_tgz_bundled_manifest: $(board_build)/$(BUNDLED_LINUX)
+	@sha256sum "$(<:$(pwd)/%=%)" | tee -a "$(HASHES)"
+	@stat -c "%8s:%n" "$(<:$(pwd)/%=%)" | tee -a "$(SIZES)"
+
 all: $(board_build)/$(OUTPUT_PREFIX).tgz
 $(board_build)/$(OUTPUT_PREFIX).tgz: \
 	$(addprefix $(board_build)/,$(OUTPUT_FILES))
