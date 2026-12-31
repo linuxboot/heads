@@ -681,6 +681,17 @@ normalize_boot_option_for_cmp() {
 					field="module $path $params"
 				fi
 				;;
+			kernel\ *)
+				rest=${field#kernel }
+				path=${rest%% *}
+				if [ "$path" = "$rest" ]; then
+					field="kernel $path"
+				else
+					params=${rest#* }
+					params=$(_strip_cmdline_quote_delimiters "$params")
+					field="kernel $path $params"
+				fi
+				;;
 		esac
 		if [ "$first" -eq 1 ]; then
 			normalized="$field"
