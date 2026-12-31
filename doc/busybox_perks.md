@@ -59,7 +59,15 @@ whole USB disks with an actual read-only `mount` via
 
 ### cpio
 **BusyBox quirk**: Stops at first TRAILER. GNU reads past it and exits 2.
-Heads pattern: `cpio -i -d "$CPIO_SAFE_FLAG" "$@" 2>/dev/null || true`.
+Heads pattern: guard the flag, since BusyBox leaves `CPIO_SAFE_FLAG` empty when it does not advertise `--no-absolute-filenames` and passing `""` makes cpio extract nothing:
+```
+if [ -n "$CPIO_SAFE_FLAG" ]; then
+	cpio -i -d "$CPIO_SAFE_FLAG" "$@" 2>/dev/null || true
+else
+	cpio -i -d "$@" 2>/dev/null || true
+fi
+```
+See `unpack_cpio()` in `initrd/bin/unpack_initramfs.sh`.
 The `|| true` handles GNU's exit 2 on multi-segment archives.
 For multi-segment extraction, the TRAILER offset is pre-computed and
 dd limits cpio's input to exactly one segment.
