@@ -77,7 +77,6 @@ adjust_cmd_line() {
 	# Strip the GRUB '---' separator (not a kernel param) but keep
 	# everything after it  --  those are initramfs params for the target OS.
 	cmdline=$(_squeeze_spaces "$(printf '%s\n' "$cmdline" | sed 's/ --- / /g;s/^--- //g;s/ ---$//g')")
-	cmdline=$(_strip_cmdline_quote_delimiters "$cmdline")
 	DEBUG "adjust_cmd_line: after removing --- separator='$cmdline'"
 	cmdline=$(_build_final_cmdline "$cmdline" "${cmdadd:-}" "${cmdremove:-}" "$CONFIG_BOOT_KERNEL_ADD")
 	DEBUG "adjust_cmd_line: after _build_final_cmdline='$cmdline'"
@@ -115,6 +114,7 @@ while read -r line; do
 	if [ "$key" = "kernel" ]; then
 		kernel_had_args="$restval"
 		fix_file_path
+		restval=$(_strip_cmdline_quote_delimiters "$restval")
 		if [ "$kexectype" = "xen" ]; then
 			# always use xen with custom arguments
 			set -- "$@" -l "$filepath" --command-line "$restval no-real-mode reboot=no vga=current"
@@ -134,9 +134,11 @@ while read -r line; do
 	if [ "$key" = "module" ]; then
 		fix_file_path
 		cmdline="$restval"
+		_module_adjusted="n"
 		if [ "$kexectype" = "xen" ]; then
 			if [ "$module_number" -eq 1 ]; then
 				adjust_cmd_line
+				_module_adjusted="y"
 			elif [ "$module_number" -eq 2 ]; then
 				if [ "$printinitrd" = "y" ]; then
 					# output the current path to initrd
@@ -146,6 +148,9 @@ while read -r line; do
 					filepath="$override_initrd"
 				fi
 			fi
+		fi
+		if [ "$_module_adjusted" = "n" ]; then
+			cmdline=$(_strip_cmdline_quote_delimiters "$cmdline")
 		fi
 		module_number=$((module_number + 1))
 		set -- "$@" --module "$filepath $cmdline"
