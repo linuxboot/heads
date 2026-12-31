@@ -638,7 +638,14 @@ check_hotp_code() {
 			BG_COLOR_MAIN_MENU="warning"
 			break
 			;;
-		1 | 3) # transient/connection errors: retry in case of USB/timing glitch
+		3) # unknown dongle state: host could not read the dongle response after sending;
+			# the code may or may not have been delivered, so do not resubmit the same code
+			DEBUG "HOTP check exit 3 (unknown dongle state) on attempt $attempt/3; not resubmitting same code"
+			HOTP="Ambiguous delivery, reconnect $DONGLE_BRAND and refresh"
+			BG_COLOR_MAIN_MENU="warning"
+			break
+			;;
+		1) # transient/connection errors: retry in case of USB/timing glitch
 			DEBUG "HOTP check exit $hotp_exit (transient) on attempt $attempt/3"
 			if [ "$attempt" -lt 3 ]; then
 				WARN "HOTP check failed (attempt $attempt/3, exit $hotp_exit), retrying"
@@ -806,8 +813,12 @@ check_hotp_code() {
 	elif [[ "$HOTP" = "Ambiguous delivery"* ]]; then
 		INTEGRITY_GATE_REQUIRED="y"
 		DEBUG "HOTP ambiguous delivery path: guiding user to reconnect and refresh without resubmitting same code"
-		STATUS "HOTP verification response was ambiguous - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
-		show_totp_until_esc
+		if [ "$CONFIG_TPM" = "y" ]; then
+			STATUS "HOTP verification response was ambiguous - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
+			show_totp_until_esc
+		else
+			STATUS "HOTP verification response was ambiguous - reconnect your $DONGLE_BRAND and refresh HOTP from the main menu"
+		fi
 		whiptail_warning --title "HOTP Verification Ambiguous" \
 			--menu "The $DONGLE_BRAND response was lost during verification.\n\nThe dongle may have already accepted the code, so this code will not be retried.\n\nReconnect your $DONGLE_BRAND, then select Refresh TOTP/HOTP from the main menu to check the current status." 0 80 2 \
 			'i' ' Return to main menu (refresh HOTP there)' \
