@@ -285,8 +285,9 @@ existing artifacts as reporting, not reproducing.
 Local clean is not enough for a CI comparison. The Talos CI job restores
 `build/ppc64` and refreshes build stamps before running `make`, so a cached CI
 build can reuse earlier outputs. Force a Talos CI cache miss before comparing
-reports, for example by bumping `CACHE_VERSION` in `.circleci/config.yml` or by
-using a fresh cache key context.
+reports, for example by updating the `CACHE_VERSION` project environment
+variable in the CircleCI project settings (it is not set in
+`.circleci/config.yml`) or by using a fresh cache key context.
 
 ### Different commits: embedded metadata changes
 
