@@ -152,6 +152,54 @@ consume_zeros() {
 	fi
 }
 
+_strip_trailing_zero_bytes() {
+	local _in="$1" _out="$2"
+	local _size _lo _mid _hi _count
+	_size=$(stat -c %s "$_in" 2>/dev/null || echo 0)
+	_lo=0
+	_hi=$_size
+	while [ "$_lo" -lt "$_hi" ]; do
+		_mid=$(( (_lo + _hi + 1) / 2 ))
+		if [ "$(tail -c "$_mid" "$_in" 2>/dev/null | tr -d '\0' 2>/dev/null | wc -c)" -eq 0 ]; then
+			_lo=$_mid
+		else
+			_hi=$((_mid - 1))
+		fi
+	done
+	_count=$_lo
+	if [ "$_count" -le 0 ]; then
+		cp "$_in" "$_out"
+	else
+		head -c $((_size - _count)) "$_in" > "$_out"
+	fi
+}
+
+_zstd_decompress_to() {
+	local _in="$1" _out="$2"
+	local _rc _stripped
+	if command -v zstd-decompress >/dev/null 2>&1; then
+		zstd-decompress -d <"$_in" >"$_out" 2>/dev/null
+		_rc=$?
+	else
+		zstd -d -q <"$_in" >"$_out" 2>/dev/null
+		_rc=$?
+	fi
+	if [ "$_rc" -eq 0 ]; then
+		return 0
+	fi
+	_stripped="$(mktemp /tmp/unpack_initramfs_zstd_in_XXXXXX 2>/dev/null)" || _stripped="/tmp/unpack_initramfs_zstd_in_$$"
+	_strip_trailing_zero_bytes "$_in" "$_stripped"
+	if command -v zstd-decompress >/dev/null 2>&1; then
+		zstd-decompress -d <"$_stripped" >"$_out" 2>/dev/null
+		_rc=$?
+	else
+		zstd -d -q <"$_stripped" >"$_out" 2>/dev/null
+		_rc=$?
+	fi
+	rm -f "$_stripped"
+	return $_rc
+}
+
 unpack_cpio() {
 	(
 		cd "$dest_dir"
@@ -175,6 +223,8 @@ unpack_first_segment() {
 	shift 3
 
 	mkdir -p "$dest_dir"
+
+	_zstd_tmp=""
 
 	# peek the beginning of the file to determine what type of content is next
 	magic="$(dd if="$unpack_archive" bs=6 count=1 status=none 2>/dev/null | tohex_plain)"
@@ -240,29 +290,43 @@ unpack_first_segment() {
 			fi
 			;;
 		28b5*)
-			set +o pipefail
-			if ( zstd-decompress -d <"$unpack_archive" 2>/dev/null || zstd -d <"$unpack_archive" 2>/dev/null ) | cpio_stream_has_dotdot; then
-				_ps=("${PIPESTATUS[@]}")
-			else
-				_ps=("${PIPESTATUS[@]}")
-			fi
-			set -o pipefail
-			if [ "${_ps[0]:-1}" -ne 0 ]; then
-				WARN "Failed to decompress initramfs archive for traversal scan (zstd rc=${_ps[0]:-1})"
+			_zstd_tmp="$(mktemp /tmp/unpack_initramfs_zstd_XXXXXX 2>/dev/null)" || _zstd_tmp="/tmp/unpack_initramfs_zstd_$$"
+			if ! _zstd_decompress_to "$unpack_archive" "$_zstd_tmp"; then
+				WARN "Failed to decompress initramfs archive for traversal scan (zstd)"
 				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
+				rm -f "$_zstd_tmp"
 				return 1
 			fi
-			_scan_rc="${_ps[1]:-2}"
+			_scan_rc=0
+			cpio_stream_has_dotdot <"$_zstd_tmp" || _scan_rc=$?
 			if [ "$_scan_rc" -eq 0 ]; then
 				DIE "Refusing initramfs archive with '..' path traversal"
 			elif [ "$_scan_rc" -ne 1 ]; then
 				WARN "Failed to scan decompressed initramfs archive for '..' path traversal (scanner rc=$_scan_rc)"
 				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
+				rm -f "$_zstd_tmp"
 				return 1
 			fi
 			;;
 		esac
 	fi
+
+	# For zstd, decompress once into a temporary file before extraction so
+	# the traversal scan (above) and extraction share one decoded output.
+	# Accept legal trailing zero padding while rejecting corrupt input.
+	case "$magic" in
+	28b5*)
+		if [ -z "$_zstd_tmp" ] || [ ! -f "$_zstd_tmp" ]; then
+			_zstd_tmp="$(mktemp /tmp/unpack_initramfs_zstd_XXXXXX 2>/dev/null)" || _zstd_tmp="/tmp/unpack_initramfs_zstd_$$"
+			if ! _zstd_decompress_to "$unpack_archive" "$_zstd_tmp"; then
+				WARN "Failed to decompress initramfs archive for extraction (zstd)"
+				DEBUG "Refusing extraction: cannot decompress zstd initramfs archive"
+				rm -f "$_zstd_tmp"
+				return 1
+			fi
+		fi
+		;;
+	esac
 
 	# read this segment of the archive, then write the rest to the next file
 	(
@@ -304,7 +368,9 @@ unpack_first_segment() {
 			;;
 		28b5*) # zstd
 			DEBUG "archive segment $magic: zstd"
-			(zstd-decompress -d 2>/dev/null || zstd -d 2>/dev/null || true) | unpack_cpio "$@"
+			cat "$_zstd_tmp" | unpack_cpio "$@"
+			rm -f "$_zstd_tmp"
+			_zstd_tmp=""
 			;;
 		*) # unknown
 			DIE "Can't decompress initramfs archive, unknown type: $magic"
