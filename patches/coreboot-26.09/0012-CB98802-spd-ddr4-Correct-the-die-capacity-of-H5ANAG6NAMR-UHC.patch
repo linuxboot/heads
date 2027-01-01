@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192kHz <24bit192khz@proton.me>
+Date: Fri, 1 Jan 2027 19:23:42 +0300
+Subject: [PATCH] spd/ddr4: Correct the die capacity of H5ANAG6NAMR-UHC
+
+The H5ANAG6NAMR is a 16 Gb package made of two 8 Gb x8 dies, like the
+MT40A1G16WBU and the K4AAG165WB. With 4 Gb per die the generated SPD
+describes half of the memory and uses the refresh timing of a 4 Gb die.
+
+The SPD table in Lenovo's firmware for the X280 (N20ET74W, memory strap
+13) has 8 Gb dies for this part, too.
+
+Regenerate the DDR4 set. The part now shares spd-13.hex, and nothing
+uses spd-16.hex any more. Of the Heads boards only the X280 is affected.
+
+TEST=X280 with this memory and an own coreboot build, not with Heads: it
+boots with spd-13.hex and Linux sees 16 GB.
+
+Signed-off-by: 24bit192kHz <24bit192khz@proton.me>
+
+Upstream status verified 2027-01-01T19:23:42+03:00: Gerrit 98802,
+patch set 1, OPEN and unmerged. It has a Code-Review +2, and a -2 about
+the name in the sign-off, not about the code.
+---
+ spd/ddr4/memory_parts.json                    |  2 +-
+ .../set-0/parts_spd_manifest.generated.txt    |  2 +-
+ spd/ddr4/set-0/spd-16.hex                     | 32 -------------------
+ .../variants/x280/memory/Makefile.mk          |  2 +-
+ 4 files changed, 3 insertions(+), 35 deletions(-)
+ delete mode 100644 spd/ddr4/set-0/spd-16.hex
+
+diff --git a/spd/ddr4/memory_parts.json b/spd/ddr4/memory_parts.json
+index 8a863efec0..421aff7afa 100644
+--- a/spd/ddr4/memory_parts.json
++++ b/spd/ddr4/memory_parts.json
+@@ -421,7 +421,7 @@
+             "attribs": {
+                 "speedMTps": 2400,
+                 "CL_nRCD_nRP": 17,
+-                "capacityPerDieGb": 4,
++                "capacityPerDieGb": 8,
+                 "diesPerPackage": 2,
+                 "packageBusWidth": 16,
+                 "ranksPerPackage": 1
+diff --git a/spd/ddr4/set-0/parts_spd_manifest.generated.txt b/spd/ddr4/set-0/parts_spd_manifest.generated.txt
+index 37b9b53f0c..769072c177 100644
+--- a/spd/ddr4/set-0/parts_spd_manifest.generated.txt
++++ b/spd/ddr4/set-0/parts_spd_manifest.generated.txt
+@@ -36,5 +36,5 @@ MT40A512M16LY-075:E,spd-12.hex
+ MT40A256M16GE-083E:B,spd-14.hex
+ K4A4G165WE-BCRC,spd-15.hex
+ H5AN4G6NAFR-UHC,spd-15.hex
+-H5ANAG6NAMR-UHC,spd-16.hex
++H5ANAG6NAMR-UHC,spd-13.hex
+ MT40A512M16LY-075:H,spd-12.hex
+diff --git a/spd/ddr4/set-0/spd-16.hex b/spd/ddr4/set-0/spd-16.hex
+deleted file mode 100644
+index 937e0cc335..0000000000
+--- a/spd/ddr4/set-0/spd-16.hex
++++ /dev/null
+@@ -1,32 +0,0 @@
+-23 11 0C 03 84 19 91 08 00 00 00 00 01 03 00 00
+-00 00 07 08 F8 0F 00 00 72 72 72 11 00 72 20 08
+-00 05 70 03 00 F0 2B 34 28 00 78 00 14 3C 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 9C B5 AC AC AC AC C1 D6 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 20 20 20 20 20 20 20
+-20 20 20 20 20 20 20 20 20 20 20 20 20 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/memory/Makefile.mk b/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/memory/Makefile.mk
+index 68617d4dfa..2a1ef900f7 100644
+--- a/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/memory/Makefile.mk
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/memory/Makefile.mk
+@@ -17,6 +17,6 @@ SPD_SOURCES += spd/ddr4/set-0/spd-13.hex      # ID = 9(0b1001)  Parts = K4AAG165
+ SPD_SOURCES += spd/ddr4/set-0/spd-15.hex      # ID = 10(0b1010)  Parts = H5AN4G6NAFR-UHC
+ SPD_SOURCES += spd/ddr4/set-0/spd-12.hex      # ID = 11(0b1011)  Parts = H5AN8G6NAFR-UHC
+ SPD_SOURCES += spd/ddr4/set-0/spd-12.hex      # ID = 12(0b1100)  Parts = H5AN8G6NAFR-UHC
+-SPD_SOURCES += spd/ddr4/set-0/spd-16.hex      # ID = 13(0b1101)  Parts = H5ANAG6NAMR-UHC
++SPD_SOURCES += spd/ddr4/set-0/spd-13.hex      # ID = 13(0b1101)  Parts = H5ANAG6NAMR-UHC
+ SPD_SOURCES += spd/ddr4/set-0/spd-12.hex      # ID = 14(0b1110)  Parts = MT40A512M16LY-075:E
+ SPD_SOURCES += spd/ddr4/set-0/spd-12.hex      # ID = 15(0b1111)  Parts = MT40A512M16LY-075:E

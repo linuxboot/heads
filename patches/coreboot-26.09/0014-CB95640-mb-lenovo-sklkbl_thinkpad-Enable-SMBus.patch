@@ -1,0 +1,53 @@
+From 64579f74e454bdbf0d78163b57809484442b7481 Mon Sep 17 00:00:00 2001
+From: Pablo Moyano <42.pablo.ms@gmail.com>
+Date: Mon, 21 Sep 2026 20:56:20 +0200
+Subject: [PATCH] mb/lenovo/sklkbl_thinkpad: Enable SMBus for InterTouch
+ touchpads
+
+The chipset device tree disables the SMBus controller by default.
+Without it, Linux cannot attach the Synaptics InterTouch SMBus device
+and falls back to PS/2, even with psmouse.synaptics_intertouch=1.
+
+On my T480 fitted with an X1 Carbon replacement touchpad (Synaptics
+TM3418-002), scrolling over PS/2 was very stuttery and some scroll
+input appeared to be missed entirely. Enabling SMBus allows the
+RMI4 driver to attach and makes scrolling smooth again.
+
+Enable SMBus in the shared SKLKBL ThinkPad device tree. All variants
+already configure SMB_CLK and SMB_DATA for their native function.
+Place the entry after HDA to match the order in chipset.cb.
+
+TEST=Built and booted on a T480 using Linux 7.2.5 with
+psmouse.synaptics_intertouch=1. Verified i801_smbus at 00:1f.4,
+rmi4_smbus attachment of TM3418-002, TrackPoint enumeration through
+RMI4 PS/2 pass-through, and smooth touchpad scrolling. Tested on
+314d9fe069 with local thinkpad_acpi identity and radio-switch fixes.
+Validated the shared device tree with sconfig for T470s, T480, T480s,
+T580, X280 and X380 Yoga; other variants have not been hardware-tested.
+
+Change-Id: I1aae22d3e261807daaae9c476c110fba40388c47
+Signed-off-by: Pablo Moyano <42.pablo.ms@gmail.com>
+Reviewed-on: https://review.coreboot.org/c/coreboot/+/95640
+Reviewed-by: Angel Pons <th3fanbus@gmail.com>
+Tested-by: build bot (Jenkins) <no-reply@coreboot.org>
+
+Upstream status verified 2027-01-01: merged after 26.09 as 64579f74e4.
+Backport without changes.
+---
+ src/mainboard/lenovo/sklkbl_thinkpad/devicetree.cb | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/devicetree.cb b/src/mainboard/lenovo/sklkbl_thinkpad/devicetree.cb
+index e946737134..b1d1d979bc 100644
+--- a/src/mainboard/lenovo/sklkbl_thinkpad/devicetree.cb
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/devicetree.cb
+@@ -76,5 +76,6 @@ chip soc/intel/skylake
+ 			end
+ 		end
+ 		device ref hda on end
++		device ref smbus on end
+ 	end
+ end
+-- 
+2.98.0
+
