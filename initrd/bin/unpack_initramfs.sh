@@ -385,7 +385,7 @@ unpack_first_segment() {
 			;;
 		28b5*) # zstd
 			DEBUG "archive segment $magic: zstd"
-			cat "$_zstd_tmp" | unpack_cpio "$@"
+			unpack_cpio "$@" <"$_zstd_tmp"
 			rm -f "$_zstd_tmp"
 			_zstd_tmp=""
 			;;
