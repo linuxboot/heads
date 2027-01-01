@@ -174,30 +174,47 @@ _strip_trailing_zero_bytes() {
 	fi
 }
 
-_zstd_decompress_to() {
+_zstd_run() {
 	local _in="$1" _out="$2"
-	local _rc _stripped
 	if command -v zstd-decompress >/dev/null 2>&1; then
 		zstd-decompress -d <"$_in" >"$_out" 2>/dev/null
-		_rc=$?
 	else
 		zstd -d -q <"$_in" >"$_out" 2>/dev/null
-		_rc=$?
 	fi
+}
+
+# Decompress a possibly zero-padded zstd frame.  zstd rejects trailing zero
+# padding, but a frame may legitimately end in a zero checksum byte, so strip
+# only the minimum number of trailing zero bytes needed to make a valid frame.
+_zstd_decompress_to() {
+	local _in="$1" _out="$2"
+	local _rc _tmp _size
+	# Fast path: no padding.
+	_zstd_run "$_in" "$_out"
+	_rc=$?
 	if [ "$_rc" -eq 0 ]; then
 		return 0
 	fi
-	_stripped="$(mktemp /tmp/unpack_initramfs_zstd_in_XXXXXX 2>/dev/null)" || _stripped="/tmp/unpack_initramfs_zstd_in_$$"
-	_strip_trailing_zero_bytes "$_in" "$_stripped"
-	if command -v zstd-decompress >/dev/null 2>&1; then
-		zstd-decompress -d <"$_stripped" >"$_out" 2>/dev/null
+	_tmp="$(mktemp /tmp/unpack_initramfs_zstd_in_XXXXXX 2>/dev/null)" || _tmp="/tmp/unpack_initramfs_zstd_in_$$"
+	cp "$_in" "$_tmp"
+	while :; do
+		_size=$(stat -c %s "$_tmp" 2>/dev/null || echo 0)
+		[ "$_size" -le 0 ] && break
+		# Only strip a trailing zero byte (true padding candidate).
+		if [ "$(tail -c 1 "$_tmp" 2>/dev/null | tr -d '\0' | wc -c)" -ne 0 ]; then
+			break
+		fi
+		head -c $((_size - 1)) "$_tmp" > "${_tmp}.tmp" 2>/dev/null || break
+		mv "${_tmp}.tmp" "$_tmp"
+		_zstd_run "$_tmp" "$_out"
 		_rc=$?
-	else
-		zstd -d -q <"$_stripped" >"$_out" 2>/dev/null
-		_rc=$?
-	fi
-	rm -f "$_stripped"
-	return $_rc
+		if [ "$_rc" -eq 0 ]; then
+			rm -f "$_tmp" "${_tmp}.tmp"
+			return 0
+		fi
+	done
+	rm -f "$_tmp" "${_tmp}.tmp"
+	return 1
 }
 
 unpack_cpio() {
