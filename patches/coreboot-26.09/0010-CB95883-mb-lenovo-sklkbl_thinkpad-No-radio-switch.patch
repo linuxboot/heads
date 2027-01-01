@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192kHz <24bit192khz@proton.me>
+Date: Fri, 1 Jan 2027 19:23:42 +0300
+Subject: [PATCH] mb/lenovo/sklkbl_thinkpad: No radio switch on T480, T480s and
+ X280
+
+These laptops have no hardware radio switch. The EC bit for it reads 0,
+so thinkpad_acpi hard-blocks Bluetooth and WWAN on every boot. The WLSW
+method of the vendor firmware returns a constant on the T480 and on the
+X280.
+
+Select H8_NO_WLAN_SWITCH. The X380 Yoga, which is no Heads board, gets it
+as well, as in the Gerrit change.
+
+TEST=T480, T480s and X280 with own coreboot builds, not with Heads:
+Bluetooth and WWAN are not hard-blocked any more on the T480 and T480s.
+On the T480 and X280 thinkpad_acpi reports "radio switch found; radios
+are enabled".
+
+Signed-off-by: 24bit192kHz <24bit192khz@proton.me>
+
+Upstream status verified 2027-01-01T19:23:42+03:00: Gerrit 95883,
+patch set 6, OPEN and unmerged. It has a Code-Review -2 about the name
+in the sign-off, not about the code. The X280 is not part of it.
+---
+ src/mainboard/lenovo/sklkbl_thinkpad/Kconfig | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/Kconfig b/src/mainboard/lenovo/sklkbl_thinkpad/Kconfig
+index 562daf58b6..ead5a36e48 100644
+--- a/src/mainboard/lenovo/sklkbl_thinkpad/Kconfig
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/Kconfig
+@@ -32,6 +32,7 @@ config BOARD_LENOVO_T470S
+ config BOARD_LENOVO_T480
+ 	select BOARD_LENOVO_SKLKBL_THINKPAD_COMMON
+ 	select DRIVERS_INTEL_DTBT
++	select H8_NO_WLAN_SWITCH
+ 	select SOC_INTEL_KABYLAKE
+ 	select MEC1653_HAS_DEBUG_UNLOCK
+ 	select VARIANT_HAS_DGPU
+@@ -39,6 +40,7 @@ config BOARD_LENOVO_T480
+ config BOARD_LENOVO_T480S
+ 	select BOARD_LENOVO_SKLKBL_THINKPAD_COMMON
+ 	select DRIVERS_INTEL_DTBT
++	select H8_NO_WLAN_SWITCH
+ 	select SOC_INTEL_KABYLAKE
+ 	select VARIANT_HAS_DGPU
+ 
+@@ -53,11 +55,13 @@ config BOARD_LENOVO_X280
+ 	select BOARD_LENOVO_SKLKBL_THINKPAD_COMMON
+ 	select DRIVERS_INTEL_DTBT
+ 	select SOC_INTEL_KABYLAKE
++	select H8_NO_WLAN_SWITCH
+ 	select HAVE_SPD_IN_CBFS
+ 
+ config BOARD_LENOVO_X380_YOGA
+ 	select BOARD_LENOVO_SKLKBL_THINKPAD_COMMON
+ 	select DRIVERS_INTEL_DTBT
++	select H8_NO_WLAN_SWITCH
+ 	select SOC_INTEL_KABYLAKE
+ 	select HAVE_SPD_IN_CBFS
+ 
