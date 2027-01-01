@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192kHz <24bit192khz@proton.me>
+Date: Fri, 1 Jan 2027 19:23:43 +0300
+Subject: [PATCH] mb/lenovo/sklkbl_thinkpad: Use the vendor's power limits on
+ T480, X280
+
+Without an override PL2 is 1.25 * TDP, that is 18 W for the 15 W CPUs of
+these laptops, which holds them far below their turbo clocks. Lenovo's
+firmware programs 25 W (cTDP up) for PL1 and 44 W for PL2. On the X280
+PACKAGE_RAPL_LIMIT in MCHBAR reads 0x00dd80c8 / 0x00428160 with it.
+
+TEST=T480 (i7-8650U) and X280 (i7-8550U) with own coreboot builds, not
+with Heads: the ramstage log shows PL1 = 25 W and PL2 = 44 W. The T480s
+was not tested with it and keeps its limits.
+
+Signed-off-by: 24bit192kHz <24bit192khz@proton.me>
+
+Upstream status verified 2027-01-01T19:23:42+03:00: not submitted.
+---
+ .../lenovo/sklkbl_thinkpad/variants/t480/overridetree.cb    | 6 ++++++
+ .../lenovo/sklkbl_thinkpad/variants/x280/overridetree.cb    | 5 +++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480/overridetree.cb b/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480/overridetree.cb
+index a771aa1916..ec8b5d2514 100644
+--- a/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480/overridetree.cb
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480/overridetree.cb
+@@ -1,6 +1,12 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ chip soc/intel/skylake
++	# Vendor's limits: cTDP up for PL1, 44 W for PL2
++	register "power_limits_config" = "{
++		.tdp_pl1_override = 25,
++		.tdp_pl2_override = 44,
++	}"
++
+ 	device domain 0 on
+ 		device ref south_xhci on
+ 			register "usb2_ports" = "{
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/overridetree.cb b/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/overridetree.cb
+index e3b6cff4ce..3b01214782 100644
+--- a/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/overridetree.cb
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/overridetree.cb
+@@ -1,6 +1,11 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ chip soc/intel/skylake
++	register "power_limits_config" = "{
++		.tdp_pl1_override = 25,
++		.tdp_pl2_override = 44,
++	}"
++
+ 	device domain 0 on
+ 		device ref south_xhci on
+ 			register "usb2_ports" = "{
