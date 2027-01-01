@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192kHz <24bit192khz@proton.me>
+Date: Fri, 1 Jan 2027 19:23:42 +0300
+Subject: [PATCH] mb/lenovo/x280: Use SATA port 1 for the M.2 slot
+
+The X280 has one M.2 2280 slot that takes a SATA or an NVMe SSD. The
+SATA pins of the slot go to port 1: GPP_E1 is -SATA1_DTCT and GPP_E5 is
+SATA1_DEVSLP. The variant inherits port 2 from the common devicetree,
+which is right for the T480 family but leaves a SATA SSD in an X280
+without a port.
+
+With Lenovo's firmware (N20ET74W) and a SATA SSD the AHCI registers show
+only port 1 implemented (PI 0x2), aggressive link power management
+supported (CAP bit 26) and device sleep present on that port (PxDEVSLP
+bit 1). Do the same.
+
+TEST=X280 (i7-8550U) with an own coreboot build, not with Heads: Linux
+reports "1/1 ports implemented (port mask 0x2)" and a 6.0 Gbps link, and
+the laptop boots from its SATA SSD. NVMe was not tested.
+
+Signed-off-by: 24bit192kHz <24bit192khz@proton.me>
+
+Upstream status verified 2027-01-01T19:23:42+03:00: not submitted.
+---
+ .../lenovo/sklkbl_thinkpad/variants/x280/overridetree.cb | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/overridetree.cb b/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/overridetree.cb
+index 1ef139c8f5..e3b6cff4ce 100644
+--- a/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/overridetree.cb
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/variants/x280/overridetree.cb
+@@ -23,6 +23,15 @@ chip soc/intel/skylake
+ 			}"
+ 		end
+ 
++		# The M.2 2280 slot (SATA or NVMe) is wired to SATA port 1
++		device ref sata on
++			register "SataSalpSupport" = "true"
++			register "SataPortsEnable[1]" = "true"
++			register "SataPortsDevSlp[1]" = "true"
++			register "SataPortsEnable[2]" = "false"
++			register "SataPortsDevSlp[2]" = "false"
++		end
++
+ 		# PCIe
+ 		#   PCIe Controller 1 - 1x2 + 2x1
+ 		#   PCIE 1-2   - RP1  - TB   - CLKOUT0 - CLKREQ0
