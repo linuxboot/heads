@@ -68,6 +68,10 @@ bls_entry() {
 	case $cmd in
 		title)
 			name=$val
+			# Legacy compatibility: the old eval-based parser stripped double
+			# quotes from titles, so saved defaults may store the unquoted form.
+			# Strip double quotes here without eval to preserve that behaviour.
+			name=$(printf '%s' "$name" | tr -d '"')
 			name=$(printf '%s' "$name" | tr -d '|')
 			;;
 		linux*)

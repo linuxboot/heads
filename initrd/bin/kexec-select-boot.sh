@@ -664,6 +664,11 @@ normalize_boot_option_for_cmp() {
 				remaining=""
 				;;
 		esac
+		# Title-only legacy matching: older parsers stripped double quotes
+		# from the entry title. Keep boot-file path tokens exact.
+		if [ "$first" -eq 1 ]; then
+			field=$(printf '%s' "$field" | tr -d '"')
+		fi
 		case "$field" in
 			append\ *)
 				rest=${field#append }
