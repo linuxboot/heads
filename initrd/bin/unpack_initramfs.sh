@@ -428,7 +428,7 @@ next_archive="$INITRAMFS_ARCHIVE"
 # The cleanup trap removes these when the script exits.
 rest_archive="$(mktemp /tmp/unpack_initramfs_rest_XXXXXX 2>/dev/null)" || rest_archive="/tmp/unpack_initramfs_rest_$$"
 next_segment="$(mktemp /tmp/unpack_initramfs_next_XXXXXX 2>/dev/null)" || next_segment="/tmp/unpack_initramfs_next_$$"
-trap 'rm -f "$rest_archive" "$next_segment"' EXIT
+trap 'rm -f "$rest_archive" "$next_segment" "${_zstd_tmp:-}"' EXIT
 
 # Break when there is no remaining data
 while [ -s "$next_archive" ]; do
