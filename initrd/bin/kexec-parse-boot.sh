@@ -161,6 +161,21 @@ grub_entry() {
 			case $val in
 				--nounzip*) val=$(printf '%s\n' "$val" | cut -d\  -f2-) ;;
 			esac
+			# Strip one matched pair of surrounding quotes from the path token
+			# only (the first whitespace-delimited token), before fix_path.
+			# Preserve unquoted paths and module parameters unchanged.
+			# Do not restore eval.
+			_modpath=$(printf '%s\n' "$val" | cut -d' ' -f1)
+			_modrest=$(printf '%s\n' "$val" | cut -s -d' ' -f2-)
+			case $_modpath in
+				\"*\") _modpath=${_modpath#\"}; _modpath=${_modpath%\"} ;;
+				\'*\') _modpath=${_modpath#\'}; _modpath=${_modpath%\'} ;;
+			esac
+			if [ -n "$_modrest" ]; then
+				val="$_modpath $_modrest"
+			else
+				val="$_modpath"
+			fi
 			fix_path "$val"
 			modules="$modules|module $path"
 			;;
