@@ -85,6 +85,9 @@ cpio_stream_has_dotdot() {
 					if (magic!="303730373031" && magic!="303730373032") { st="DRAIN"; continue }
 					namesize=hdfield(substr(hdr,189,16))
 					filesize=hdfield(substr(hdr,109,16))
+					mode=hdfield(substr(hdr,29,16))
+					# BusyBox cpio masks symlink target sizes to 13 bits.
+					if (int(mode/4096)%16==10) filesize=filesize%8192
 					if (namesize > 8191) { bad=1; st="DRAIN"; continue }
 					namehex=""; namenul=0; got=0; need=namesize; st="NAME"
 					if (need==0) { st="NPAD"; need=al4(110); got=0 }
