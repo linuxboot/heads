@@ -171,6 +171,7 @@ The ISO boot flow consists of 7 steps, with branching after step 3:
 
 ```
   Step 1: Signature verification ──FAIL→ abort
+    └── unsigned ISO → prompt, or refuse under Restricted Boot
   Step 2: Mount ISO
   Step 3: loopback.cfg?
     ├── FOUND → Step 4: Fast-path gate
@@ -183,7 +184,9 @@ The ISO boot flow consists of 7 steps, with branching after step 3:
 ```
 
 1. **Signature verification**: Check for `.sig` or `.asc` detached signature.
-   Unsigned ISOs prompt the user before proceeding.
+   Unsigned ISOs prompt the user before proceeding, unless Restricted Boot
+   is enabled (`CONFIG_RESTRICTED_BOOT=y`), in which case boot is refused
+   ("Unsigned ISO boot not allowed with Restricted Boot.").
 
 2. **Mount ISO**: Mount the ISO file as a loopback device at `/boot`.
 
