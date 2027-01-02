@@ -67,9 +67,18 @@ cpio_stream_has_dotdot() {
 		for (i=1; i<=length(h); i+=2) out=out sprintf("%c", hd(substr(h,i,2)))
 		return out
 	}
-	function hdfield(h) { return hd(od2a(h)) }
+	function hdfield(h,   s,i,c) {
+		s=od2a(h)
+		if (length(s)!=8) { err=1; return 0 }
+		s=tolower(s)
+		for (i=1; i<=8; i++) {
+			c=substr(s,i,1)
+			if (index("0123456789abcdef",c)==0) { err=1; return 0 }
+		}
+		return hd(s)
+	}
 	function al4(n) { if (n%4==0) return 0; return 4-(n%4) }
-	BEGIN { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0; bad=0 }
+	BEGIN { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0; bad=0; err=0 }
 	{
 		line=$0
 		gsub(/^[ \t]+/,"",line)
@@ -88,6 +97,7 @@ cpio_stream_has_dotdot() {
 					mode=hdfield(substr(hdr,29,16))
 					# BusyBox cpio masks symlink target sizes to 13 bits.
 					if (int(mode/4096)%16==10) filesize=filesize%8192
+					if (err) { st="DRAIN"; continue }
 					if (namesize > 8191) { bad=1; st="DRAIN"; continue }
 					namehex=""; namenul=0; got=0; need=namesize; st="NAME"
 					if (need==0) { st="NPAD"; need=al4(110); got=0 }
@@ -127,7 +137,7 @@ cpio_stream_has_dotdot() {
 			}
 		}
 	}
-	END { exit (bad ? 0 : 1) }
+	END { exit (err ? 2 : (bad ? 0 : 1)) }
 	'
 	_ps=("${PIPESTATUS[@]}")
 	[ "$_pf" -eq 1 ] && set -o pipefail
