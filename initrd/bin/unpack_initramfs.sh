@@ -155,28 +155,6 @@ consume_zeros() {
 	fi
 }
 
-_strip_trailing_zero_bytes() {
-	local _in="$1" _out="$2"
-	local _size _lo _mid _hi _count
-	_size=$(stat -c %s "$_in" 2>/dev/null || echo 0)
-	_lo=0
-	_hi=$_size
-	while [ "$_lo" -lt "$_hi" ]; do
-		_mid=$(( (_lo + _hi + 1) / 2 ))
-		if [ "$(tail -c "$_mid" "$_in" 2>/dev/null | tr -d '\0' 2>/dev/null | wc -c)" -eq 0 ]; then
-			_lo=$_mid
-		else
-			_hi=$((_mid - 1))
-		fi
-	done
-	_count=$_lo
-	if [ "$_count" -le 0 ]; then
-		cp "$_in" "$_out"
-	else
-		head -c $((_size - _count)) "$_in" > "$_out"
-	fi
-}
-
 _zstd_run() {
 	local _in="$1" _out="$2"
 	if command -v zstd-decompress >/dev/null 2>&1; then
@@ -186,47 +164,143 @@ _zstd_run() {
 	fi
 }
 
-# Decompress a possibly zero-padded zstd frame.  zstd rejects trailing zero
-# padding, but a frame may legitimately end in a zero checksum byte, so strip
-# all trailing zero padding in one operation, then re-append up to four zero
-# bytes one at a time to recover a checksum that itself ends in zero.  Corrupt
-# or truncated frames are still rejected.
+# Decompress the first complete zstd frame, ignoring any trailing data or
+# zero padding.  The frame boundary is derived from its headers (including
+# the optional checksum), so trailing bytes cannot make a valid frame fail
+# and payload bytes are never mistaken for padding.  Corrupt or truncated
+# frames are still rejected.
 _zstd_decompress_to() {
 	local _in="$1" _out="$2"
-	local _rc _stripped _tmp _i
-	# Fast path: no padding.
-	_zstd_run "$_in" "$_out"
-	_rc=$?
-	if [ "$_rc" -eq 0 ]; then
-		return 0
+	local _pf=0 _ps _len _tmp _rc
+	set -o | grep -qE '^pipefail[[:space:]]+on' && _pf=1
+	set +o pipefail
+	_hexfile="$(mktemp /tmp/unpack_initramfs_hex_XXXXXX 2>/dev/null)" || _hexfile="/tmp/unpack_initramfs_hex_$$"
+	hexdump -v -e '16/1 "%02x " "\n"' "$_in" >"$_hexfile" 2>/dev/null
+	_hex_rc=$?
+	_len="$(awk '
+	function hv(h,   i,c,v,cl) {
+		v=0; h=tolower(h)
+		for (i=1; i<=length(h); i++) {
+			c=substr(h,i,1)
+			cl=index("0123456789abcdef",c)-1
+			if (cl<0) cl=0
+			v=v*16+cl
+		}
+		return v
+	}
+	BEGIN {
+		st="MAGIC"; magicgot=0; pos=0; bad=0; done=0
+		fcs_flag=0; single=0; checksum=0; dict_flag=0; chkgot=0
+		optneed=0; optgot=0
+		bhgot=0; bhval=0
+		data_remain=0
+	}
+	{
+		line=$0
+		gsub(/^[ \t]+/,"",line)
+		n=split(line,a,/ +/)
+		for (i=1; i<=n; i++) {
+			b=a[i]
+			if (b=="") continue
+			if (done || bad) { next }
+			if (st=="MAGIC") {
+				magic[magicgot]=b; magicgot++; pos++
+				if (magicgot==4) {
+					if (magic[0]!="28" || magic[1]!="b5" || magic[2]!="2f" || magic[3]!="fd") { bad=1 }
+					else st="FHD"
+				}
+			} else if (st=="FHD") {
+				fhd=hv(b); pos++
+				fcs_flag=int(fhd/64)%4
+				single=int(fhd/32)%2
+				checksum=int(fhd/4)%2
+				dict_flag=fhd%4
+				wlen = (single==0) ? 1 : 0
+				dlen = (dict_flag==0)?0:(dict_flag==1?1:(dict_flag==2?2:4))
+				if (single==1) {
+					if (fcs_flag==0) flen=1
+					else if (fcs_flag==1) flen=2
+					else if (fcs_flag==2) flen=4
+					else flen=8
+				} else {
+					if (fcs_flag==0) flen=0
+					else if (fcs_flag==1) flen=2
+					else if (fcs_flag==2) flen=4
+					else flen=8
+				}
+				optneed = wlen + dlen + flen
+				optgot = 0
+				if (optneed==0) { st="BLOCKHDR" }
+				else { st="OPTFIELDS" }
+			} else if (st=="OPTFIELDS") {
+				pos++; optgot++
+				if (optgot>=optneed) { st="BLOCKHDR" }
+			} else if (st=="BLOCKHDR") {
+				if (bhgot==0) { bhval=hv(b); bhgot=1; pos++ }
+				else if (bhgot==1) { bhval=bhval + hv(b)*256; bhgot=2; pos++ }
+				else { bhval=bhval + hv(b)*65536; bhgot=3; pos++
+					block_last = bhval % 2
+					block_type = int(bhval/2) % 4
+					block_size = int(bhval/8)
+					bhgot=0; bhval=0
+					if (block_type==3) { bad=1 }
+					else {
+						if (block_type==1) data_remain=1
+						else data_remain=block_size
+						if (data_remain==0) {
+							if (block_last==1) {
+								if (checksum==1) { st="CHECKSUM"; chkgot=0 }
+								else { done=1; st="TRAIL" }
+							} else {
+								st="BLOCKHDR"
+							}
+						} else {
+							st="BLOCKDATA"
+						}
+					}
+				}
+			} else if (st=="BLOCKDATA") {
+				pos++; data_remain--
+				if (data_remain<=0) {
+					if (block_last==1) {
+						if (checksum==1) { st="CHECKSUM"; chkgot=0 }
+						else { done=1; st="TRAIL" }
+					} else {
+						st="BLOCKHDR"
+					}
+				}
+			} else if (st=="CHECKSUM") {
+				pos++; chkgot++
+				if (chkgot>=4) { done=1; st="TRAIL" }
+			} else if (st=="TRAIL") {
+			}
+		}
+	}
+	END {
+		if (bad || !done) exit 1
+		print pos
+	}
+	' "$_hexfile" 2>/dev/null)"
+	_awk_rc=$?
+	rm -f "$_hexfile"
+	[ "$_pf" -eq 1 ] && set -o pipefail
+	if [ "$_hex_rc" -ne 0 ] || [ "$_awk_rc" -ne 0 ] || [ -z "$_len" ]; then
+		return 1
 	fi
-	_stripped="$(mktemp /tmp/unpack_initramfs_zstd_in_XXXXXX 2>/dev/null)" || _stripped="/tmp/unpack_initramfs_zstd_in_stripped_$$"
-	_strip_trailing_zero_bytes "$_in" "$_stripped"
-	# Try the fully stripped frame first.
-	_zstd_run "$_stripped" "$_out"
-	_rc=$?
-	if [ "$_rc" -eq 0 ]; then
-		rm -f "$_stripped"
-		return 0
+	case "$_len" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	if [ "$_len" -le 0 ]; then
+		return 1
 	fi
-	# A frame whose checksum ends in zero may have had a real checksum byte
-	# stripped; re-append at most four zero bytes, one at a time.
-	_tmp="$(mktemp /tmp/unpack_initramfs_zstd_in_XXXXXX 2>/dev/null)" || _tmp="/tmp/unpack_initramfs_zstd_in_retry_$$"
-	cp "$_stripped" "$_tmp"
-	_i=0
-	while [ "$_i" -lt 4 ]; do
-		printf '\0' >> "$_tmp" 2>/dev/null || break
-		_i=$((_i + 1))
-		_zstd_run "$_tmp" "$_out"
-		_rc=$?
-		if [ "$_rc" -eq 0 ]; then
-			rm -f "$_stripped" "$_tmp"
-			return 0
-		fi
-	done
-	rm -f "$_stripped" "$_tmp"
-	return 1
+	_tmp="$(mktemp /tmp/unpack_initramfs_zstd_in_XXXXXX 2>/dev/null)" || _tmp="/tmp/unpack_initramfs_zstd_in_$$"
+	head -c "$_len" "$_in" >"$_tmp" 2>/dev/null
+	_zstd_run "$_tmp" "$_out"
+	_rc=$?
+	rm -f "$_tmp"
+	return $_rc
 }
+
 
 unpack_cpio() {
 	(
