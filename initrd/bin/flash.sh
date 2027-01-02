@@ -50,8 +50,16 @@ flash_rom() {
   ROM=$1
   DEBUG "flash_rom: ROM=$ROM READ=$READ — selecting read or write path"
   if [ "$READ" -eq 1 ]; then
-    $CONFIG_FLASH_OPTIONS -r "${ROM}" \
-    || recovery "Backup to $ROM failed"
+    if [ "$FLASH_READ_NO_RECOVERY" = "1" ]; then
+      # Opt-in for callers that handle the failure themselves
+      # (secret_from_rom_hash): return nonzero instead of opening the
+      # recovery shell so the caller's error handling can run.
+      $CONFIG_FLASH_OPTIONS -r "${ROM}" \
+      || { DEBUG "flash_rom: ROM read failed; returning nonzero"; exit 1; }
+    else
+      $CONFIG_FLASH_OPTIONS -r "${ROM}" \
+      || recovery "Backup to $ROM failed"
+    fi
   else
     STATUS "Preparing new ROM image for flashing"
     cp "$ROM" /tmp/${CONFIG_BOARD}.rom
