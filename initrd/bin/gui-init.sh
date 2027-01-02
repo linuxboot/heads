@@ -10,6 +10,7 @@ export BG_COLOR_MAIN_MENU="normal"
 . /etc/gpg_functions.sh
 . /etc/luks-functions.sh
 . /tmp/config
+RESEAL_SIGNATURE_REFUSED="n"
 
 # Detect the terminal this gui-init session is running on.  The user
 # interacting with gui-init (via whiptail) is the source of truth for the
@@ -159,6 +160,9 @@ gate_reseal_with_integrity_report() {
 		&& [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ] \
 		&& ! mount_boot; then
 		DEBUG "gate_reseal_with_integrity_report: boot device is missing. ignored per enabled CONFIG_IGNORE_MISSING_BOOT_DEV"
+		# No signature validation runs on this path; update_totp's
+		# mounted-branch reseal guard re-checks /boot when it sees this.
+		GATE_SKIPPED_SIGNATURE_VALIDATION="y"
 		STATUS "Integrity checks passed for reseal prerequisites. Boot device is missing."
 	else
 		DEBUG "returned from integrity report, now running investigation"
@@ -181,6 +185,8 @@ gate_reseal_with_integrity_report() {
 				--msgbox "$sig_fail_msg" 0 80
 			return 1
 		fi
+		# Clear skip marker only after a real signature validation succeeded.
+		GATE_SKIPPED_SIGNATURE_VALIDATION=""
 		STATUS_OK "Integrity checks passed for reseal prerequisites"
 	fi
 
@@ -216,6 +222,19 @@ gate_reseal_with_integrity_report() {
 	return 0
 }
 
+verify_boot_signature_for_reseal() {
+	TRACE_FUNC
+	if detached_kexec_signature_valid /boot; then
+		RESEAL_SIGNATURE_REFUSED="n"
+		return 0
+	fi
+	WARN "Detached signature verification failed; refusing reseal action"
+	RESEAL_SIGNATURE_REFUSED="y"
+	whiptail_error --title 'ERROR: Signature Verification Failed' \
+		--msgbox "Cannot proceed with sealing new secrets because /boot/kexec.sig could not be verified with your current keyring.\n\nTreat /boot as untrusted and recover ownership first." 0 80
+	return 1
+}
+
 generate_totp_hotp() {
 	TRACE_FUNC
 	tpm_owner_passphrase="$1" # May be empty, will prompt if needed and empty
@@ -230,31 +249,45 @@ generate_totp_hotp() {
 		TRACE_FUNC
 		/bin/seal-hotpkey.sh ||
 			DIE "Failed to generate HOTP secret"
-	elif /bin/seal-totp.sh "$BOARD_NAME" "$tpm_owner_passphrase"; then
-		if [ -x /bin/hotp_verification ]; then
-			# If we have a TPM and a HOTP USB Security dongle
-			if [ "$CONFIG_TOTP_SKIP_QRCODE" != y ]; then
-				INPUT "Once you have scanned the QR code, press Enter to configure your $DONGLE_BRAND"
-			fi
-			TRACE_FUNC
-			/bin/seal-hotpkey.sh || DIE "Failed to generate HOTP secret"
-		else
-			if [ "$CONFIG_TOTP_SKIP_QRCODE" != y ]; then
-				INPUT "Once you have scanned the QR code, press Enter to continue"
-			fi
-		fi
-		clear
 	else
-		# seal-totp.sh already printed an explanatory error (e.g. missing
-		# primary handle) and guided the user to reset the TPM.  Don't add
-		# confusing generic warnings here, just propagate failure.
-		return 1
+		# Refuse before seal-totp.sh replaces the TOTP secret when a TPM2
+		# HOTP counter index belongs to rollback protection (or cannot be
+		# inspected), so TOTP and HOTP cannot diverge. create_hotp_counter()
+		# keeps this check as defense in depth.
+		if [ "$CONFIG_TPM" = "y" ] && [ -x /bin/hotp_verification ]; then
+			check_hotp_counter_index_safe_for_reseal
+		fi
+		if /bin/seal-totp.sh "$BOARD_NAME" "$tpm_owner_passphrase"; then
+			if [ -x /bin/hotp_verification ]; then
+				# If we have a TPM and a HOTP USB Security dongle
+				if [ "$CONFIG_TOTP_SKIP_QRCODE" != y ]; then
+					INPUT "Once you have scanned the QR code, press Enter to configure your $DONGLE_BRAND"
+				fi
+				TRACE_FUNC
+				/bin/seal-hotpkey.sh || DIE "Failed to generate HOTP secret"
+			else
+				if [ "$CONFIG_TOTP_SKIP_QRCODE" != y ]; then
+					INPUT "Once you have scanned the QR code, press Enter to continue"
+				fi
+			fi
+			clear
+		else
+			# seal-totp.sh already printed an explanatory error (e.g. missing
+			# primary handle) and guided the user to reset the TPM.  Don't add
+			# confusing generic warnings here, just propagate failure.
+			return 1
+		fi
 	fi
 }
 
 prompt_missing_gpg_key_action() {
 	TRACE_FUNC
 	local retry_label retry_msg
+	# Signature refusal is not a missing signing key: the signature error was
+	# already reported by verify_boot_signature_for_reseal. Do not prompt.
+	if [ "${RESEAL_SIGNATURE_REFUSED:-n}" = "y" ]; then
+		return 1
+	fi
 	# we don't want to prompt the user for a missing gpg key if there is no /boot device
 	# and the config tells us to ignore these errors.
 	if [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ] && ! mount_boot; then
@@ -356,8 +389,19 @@ EOF
 						update_totp || true
 						BG_COLOR_MAIN_MENU="normal"
 						if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null; then
+							# The gate's ignore-missing-boot path skipped signature
+							# validation, but /boot is present now.  A reseal re-signs
+							# /boot via update_checksums, so the signature must be
+							# verified first; detached_kexec_signature_valid returns 1
+							# on failure and the reseal is refused here.
+							if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+								# Secret was already replaced; refresh display so stale
+								# TOTP/HOTP values are not left on screen, then refuse reseal.
+								update_totp && update_hotp || true
+								return 1
+							fi
 							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
-						elif [ "$CONFIG_TPM" = "y" ]; then
+						else
 							# This command is the tail of update_totp(): its status becomes the
 							# function's return, consumed by 'update_totp && update_hotp' at the
 							# boot body and the menu Refresh path — nonzero skips the HOTP refresh.
@@ -368,9 +412,12 @@ EOF
 							# prompt_missing_gpg_key_action: 1 when the flag skips it or the user
 							# returns to the menu. The trailing [ flag = y ] accepts that 1 so the
 							# intentional ignore-mode skip is not surfaced to the caller as a failure.
-							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action || [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ]
+							# The unverified-reseal refusal moved inside
+							# reseal_tpm_disk_decryption_key: it verifies the /boot volume it
+							# mounts, so a gate-skipped reseal is refused there without
+							# aborting this chain.
+							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action || { [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" = "y" ] && [ "${RESEAL_SIGNATURE_REFUSED:-n}" != "y" ]; }
 						fi
-						# no TPM and no /boot: nothing to reseal on this path.
 					fi
 				fi
 				;;
@@ -402,6 +449,68 @@ EOF
 	fi
 }
 
+# Single-shot confirmation of a freshly generated HOTP secret.
+#
+# unseal-hotp.sh increments the stored counter before it returns the code, so
+# the increment is consumed before the check outcome is known.  A failed check
+# can therefore leave the stored counter one ahead of the dongle.  When the
+# failure proves the dongle never advanced, roll the stored counter back so it
+# matches the dongle again.  When the failure is ambiguous (the dongle may
+# have matched and advanced before the error), leave the stored counter alone:
+# rolling it back could leave it one BEHIND the dongle, which the dongle's
+# forward-only look-ahead window cannot recover, while a counter at most one
+# ahead is absorbed by the next successful verification.
+confirm_hotp_generation() {
+	TRACE_FUNC
+	local hotp_check_exit hotp_counter_value hotp_fail_reason
+	HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh)
+	if [ -z "$HOTP" ]; then
+		# unseal-hotp.sh may exit before incrementing, or after a TPM2
+		# counter increment whose output could not be written or
+		# returned. The stored counter state cannot be confirmed here.
+		DEBUG "confirm_hotp_generation: unseal produced no code; counter state unknown"
+		hotp_fail_reason="The newly generated HOTP secret could not be unsealed for confirmation.\n\nThe stored counter state could not be confirmed. If verification later fails, the HOTP look-ahead window will absorb a single counter advance on the next successful verification, or regenerate the HOTP secret."
+	else
+		hotp_verification check "$HOTP" >/dev/null 2>&1
+		hotp_check_exit=$?
+		case "$hotp_check_exit" in
+		0)
+			HOTP="Success"
+			BG_COLOR_MAIN_MENU="normal"
+			return 0
+			;;
+		# The dongle provably did not advance: the code was never
+		# delivered (1, 7, 100), rejected before verification (2, 5, 6),
+		# or compared without a match (4).
+		1 | 2 | 4 | 5 | 6 | 7 | 100)
+			WARN "confirm_hotp_generation: check exit $hotp_check_exit; dongle did not advance"
+			if hotp_counter_value="$(HEADS_NONFATAL_UNSEAL=y read_hotp_counter)" &&
+				decrement_hotp_counter "$hotp_counter_value"; then
+				hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed, but the stored counter was rolled back to stay in sync with the $DONGLE_BRAND."
+			else
+				if [ "$CONFIG_TPM" = "y" ] && [ "$CONFIG_TPM2_TOOLS" != "y" ]; then
+					hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed. The stored counter could not be rolled back and its state is unknown; if verification later fails, the HOTP look-ahead window will absorb a single counter advance on the next successful verification, or regenerate the HOTP secret."
+				else
+					hotp_fail_reason="The confirmation check of the newly generated HOTP secret failed. The stored counter could not be rolled back and is one step ahead of the $DONGLE_BRAND; its look-ahead window will absorb the difference on the next successful verification."
+				fi
+			fi
+			;;
+		*)
+			# Exit 3 (unknown error), 8 (connection lost during the
+			# process), or anything else: the dongle may have matched
+			# and advanced.
+			WARN "confirm_hotp_generation: check exit $hotp_check_exit; dongle state unknown"
+			hotp_fail_reason="The confirmation check of the newly generated HOTP secret could not be completed. The $DONGLE_BRAND may or may not have advanced its counter, so the stored counter was left unchanged; it is either in sync or one step ahead, and the look-ahead window will absorb the difference on the next successful verification."
+			;;
+		esac
+	fi
+	HOTP="Unverified"
+	BG_COLOR_MAIN_MENU="warning"
+	whiptail_warning --title "HOTP Confirmation Failed" \
+		--msgbox "$hotp_fail_reason\n\nVerify again with 'Refresh TOTP/HOTP' in the main menu. If verification keeps failing, generate a new TOTP/HOTP secret (Options -> TPM/TOTP/HOTP Options -> Generate new TOTP/HOTP secret)." 0 80
+	return 1
+}
+
 update_hotp() {
 	TRACE_FUNC
 	HOTP="Unverified"
@@ -410,7 +519,7 @@ update_hotp() {
 		return
 	fi
 
-	local hotp_token_info hotp_exit attempt
+	local hotp_token_info
 
 	if [ "$CONFIG_TPM" != "y" ] && ! grep -q /boot /proc/mounts; then
 		# A /boot entry can exist without being mounted (for example
@@ -454,14 +563,36 @@ update_hotp() {
 	# Show dongle firmware version with color coding so users know when to upgrade
 	hotpkey_fw_display "$hotp_token_info" "$DONGLE_BRAND"
 
-	# Unseal HOTP secret from TPM once; if this fails don't proceed at all
+	# Obtain HOTP secret once; if this fails don't proceed at all
 	HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh)
 	if [ -z "$HOTP" ]; then
-		WARN "Unable to unseal HOTP secret from TPM"
-		HOTP="Error checking code, Insert $DONGLE_BRAND and retry"
+		if [ "$CONFIG_TPM" = "y" ]; then
+			WARN "Unable to unseal HOTP secret from TPM"
+			HOTP="Error checking code, Insert $DONGLE_BRAND and retry"
+		else
+			WARN "Unable to obtain HOTP secret"
+			HOTP="Error checking HOTP code"
+		fi
 		BG_COLOR_MAIN_MENU="warning"
 		return
 	fi
+
+	check_hotp_code "$HOTP"
+}
+
+# Verify the HOTP code passed in $1, which update_hotp obtained from the
+# single unseal of this check cycle. The retry option below re-enters this
+# function with the same code instead of re-running the unseal: unseal-hotp.sh
+# increments the stored counter before the caller ever checks the code, so a
+# re-unseal per retry would advance the stored counter without a matching
+# dongle advance and desynchronize the pair (issue #2286).
+check_hotp_code() {
+	TRACE_FUNC
+	local hotp_exit attempt
+
+	# On a retry entry HOTP holds the "Error checking code" status string;
+	# restore the code so the loop below verifies it instead.
+	HOTP="$1"
 
 	# Try HOTP check up to 3 times.
 	# Retries handle transient USB/timing failures; a definitive code mismatch
@@ -470,8 +601,17 @@ update_hotp() {
 	for attempt in 1 2 3; do
 		# Don't output HOTP codes to screen, so as to make replay attacks harder
 		STATUS "Verifying HOTP code"
-		hotp_verification check "$HOTP"
+		hotp_verification check "$HOTP" >/tmp/hotp_check 2>&1
 		hotp_exit=$?
+		if [ "$hotp_exit" -ne 0 ]; then
+			DEBUG "hotp_verification check failed (attempt $attempt/3, exit $hotp_exit): $(tr '\n' ' ' </tmp/hotp_check 2>/dev/null)"
+		fi
+		# NK3 reports an unconfigured slot as RET_SLOT_NOT_CONFIGURED (exit 3);
+		# detect by output so we can use the existing slot-not-programmed path.
+		if [ "$hotp_exit" -eq 3 ] && grep -qi "slot.*not configured\|slot not programmed" /tmp/hotp_check 2>/dev/null; then
+			DEBUG "HOTP exit 3 indicates NK3 slot not configured; remapping to slot-not-programmed path"
+			hotp_exit=6
+		fi
 		case "$hotp_exit" in
 		0)
 			HOTP="Success"
@@ -480,36 +620,70 @@ update_hotp() {
 			return
 			;;
 		4 | 7) # 4: code incorrect, 7: not a valid HOTP code — no point retrying same code
+			WARN "HOTP verification returned invalid code (attempt $attempt/3, exit $hotp_exit)"
 			HOTP="Invalid code"
 			BG_COLOR_MAIN_MENU="error"
 			break
 			;;
 		6) # EXIT_SLOT_NOT_PROGRAMMED — sealing was never completed or failed mid-way
+			DEBUG "HOTP verification indicates slot not configured/programmed (exit $hotp_exit)"
+			INTEGRITY_GATE_REQUIRED="y"
 			HOTP="HOTP slot not configured"
 			BG_COLOR_MAIN_MENU="warning"
 			break
 			;;
-		*)
-			# Transient error (USB glitch etc.) — retry if attempts remain
+		8) # ambiguous delivery: dongle may have accepted the code and advanced its counter
+			DEBUG "HOTP check exit 8 (ambiguous delivery) on attempt $attempt/3; not resubmitting same code"
+			HOTP="Ambiguous delivery, reconnect $DONGLE_BRAND and refresh"
+			BG_COLOR_MAIN_MENU="warning"
+			break
+			;;
+		3) # unknown dongle state: host could not read the dongle response after sending;
+			# the code may or may not have been delivered, so do not resubmit the same code
+			DEBUG "HOTP check exit 3 (unknown dongle state) on attempt $attempt/3; not resubmitting same code"
+			HOTP="Ambiguous delivery, reconnect $DONGLE_BRAND and refresh"
+			BG_COLOR_MAIN_MENU="warning"
+			break
+			;;
+		1) # transient/connection errors: retry in case of USB/timing glitch
+			DEBUG "HOTP check exit $hotp_exit (transient) on attempt $attempt/3"
 			if [ "$attempt" -lt 3 ]; then
-				WARN "HOTP check failed (attempt $attempt/3), retrying"
+				WARN "HOTP check failed (attempt $attempt/3, exit $hotp_exit), retrying"
 			else
+				WARN "HOTP check failed after 3 attempts (exit $hotp_exit)"
 				HOTP="Error checking code, Insert $DONGLE_BRAND and retry"
 				BG_COLOR_MAIN_MENU="warning"
 			fi
+			;;
+		*)
+			# Definitive or unknown nonzero exit (wrong PIN, bad params, unsupported command, etc.).
+			# Retrying the same code will not change the result.
+			WARN "HOTP check failed (exit $hotp_exit), not retrying"
+			HOTP="Error checking code, Insert $DONGLE_BRAND and retry"
+			BG_COLOR_MAIN_MENU="warning"
+			break
 			;;
 		esac
 	done
 
 	if [[ "$HOTP" = "HOTP slot not configured" ]]; then
 		WARN "$DONGLE_BRAND HOTP slot is not configured"
-		STATUS "Verify TOTP against your phone to confirm TPM is intact, then press Escape to continue"
-		show_totp_until_esc
-		whiptail_warning --title "HOTP Not Configured" \
-			--menu "The HOTP slot on your $DONGLE_BRAND is not configured.\n\nThis can happen if HOTP sealing was interrupted (connection error, dongle removed during setup).\n\nPlease generate a new TOTP/HOTP secret to configure it." 0 80 2 \
-			'g' ' Generate new TOTP/HOTP secret' \
-			'x' ' Exit to recovery shell' \
-			2>/tmp/whiptail || recovery "GUI menu failed"
+		if [ "$CONFIG_TPM" = "y" ]; then
+			STATUS "Verify TOTP against your phone to confirm TPM is intact, then press Escape to continue"
+			show_totp_until_esc
+			whiptail_warning --title "HOTP Not Configured" \
+				--menu "The HOTP slot on your $DONGLE_BRAND is not configured.\n\nThis can happen if HOTP sealing was interrupted (connection error, dongle removed during setup).\n\nPlease generate a new TOTP/HOTP secret to configure it." 0 80 2 \
+				'g' ' Generate new TOTP/HOTP secret' \
+				'x' ' Exit to recovery shell' \
+				2>/tmp/whiptail || recovery "GUI menu failed"
+		else
+			STATUS "HOTP code unavailable"
+			whiptail_warning --title "HOTP code unavailable" \
+				--menu "The HOTP code is not available.\n\nIf you have just completed a factory reset or reflashed BIOS, generate a new HOTP secret.\n\nIf you did not just reset or reflash, this could indicate firmware tampering. HOTP is the firmware integrity check on this board." 0 80 2 \
+				'g' ' Generate new TOTP/HOTP secret' \
+				'x' ' Exit to recovery shell' \
+				2>/tmp/whiptail || recovery "GUI menu failed"
+		fi
 
 		option=$(cat /tmp/whiptail)
 		case "$option" in
@@ -517,19 +691,32 @@ update_hotp() {
 			if gate_reseal_with_integrity_report && (whiptail_warning --title 'Generate new TOTP/HOTP secret' \
 				--yesno "This will erase your old secret and replace it with a new one!\n\nDo you want to proceed?" 0 80); then
 				if generate_totp_hotp; then
-					update_totp || true
-					HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh)
-					[ -n "$HOTP" ] && hotp_verification check "$HOTP" >/dev/null 2>&1 && HOTP="Success"
-					BG_COLOR_MAIN_MENU="normal"
-					if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null || [ "$CONFIG_TPM" = "y" ]; then
-						# A TPM board with /boot not mountable still reseals:
-						# reseal_tpm_disk_decryption_key applies its own mount/policy
-						# (recovery with the flag unset, or a documented return 1 under
-						# CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this status
-						# on this path, so no acceptance tail is needed.
-						reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
+					if [ "$CONFIG_TPM" = "y" ]; then
+						update_totp || true
+						confirm_hotp_generation
+						if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null; then
+							# The gate's ignore-missing-boot path skipped signature
+							# validation, but /boot is present now.  A reseal re-signs
+							# /boot via update_checksums, so the signature must be
+							# verified first; detached_kexec_signature_valid returns 1
+							# on failure and the reseal is refused here.
+							if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+								# Secret was already replaced; refresh display so stale
+								# TOTP/HOTP values are not left on screen, then refuse reseal.
+								update_totp && update_hotp || true
+								return 1
+							fi
+							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
+							# Keep /boot mounted read-only so future TPMTOTP
+							# updates don't fail if reseal fails, we tried
+							mount -o ro,remount /boot
+						elif [ "$CONFIG_IGNORE_MISSING_BOOT_DEV" != "y" ]; then
+							# Mount failed; let the helper retry and apply recovery policy.
+							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
+						fi
+					else
+						confirm_hotp_generation
 					fi
-					# no TPM and no /boot: nothing to reseal on this path.
 				fi
 			fi
 			;;
@@ -540,60 +727,146 @@ update_hotp() {
 		return
 	elif [[ "$HOTP" = "Invalid code" ]]; then
 		INTEGRITY_GATE_REQUIRED="y"
-		STATUS "HOTP failed - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
-		show_totp_until_esc
-		local hotp_error_msg
-		hotp_error_msg="ERROR: $CONFIG_BRAND_NAME couldn't validate the HOTP code.\n\nIf you just reflashed your BIOS, you should generate a new TOTP/HOTP secret.\n\nIf you have not just reflashed your BIOS, THIS COULD INDICATE TAMPERING!\n\nHow would you like to proceed?"
-		whiptail_error --title "ERROR: HOTP Validation Failed!" \
-			--menu "$hotp_error_msg" 0 80 3 \
-			'g' ' Generate new TOTP/HOTP secret' \
-			'i' ' Ignore error and continue to main menu' \
+		if [ "$CONFIG_TPM" = "y" ]; then
+			STATUS "HOTP failed - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
+			show_totp_until_esc
+			local hotp_error_msg
+			hotp_error_msg="ERROR: $CONFIG_BRAND_NAME couldn't validate the HOTP code.\n\nIf you just reflashed your BIOS, you should generate a new TOTP/HOTP secret.\n\nIf you have not just reflashed your BIOS, THIS COULD INDICATE TAMPERING!\n\nHow would you like to proceed?"
+			whiptail_error --title "ERROR: HOTP Validation Failed!" \
+				--menu "$hotp_error_msg" 0 80 3 \
+				'g' ' Generate new TOTP/HOTP secret' \
+				'i' ' Ignore error and continue to main menu' \
+				'x' ' Exit to recovery shell' \
+				2>/tmp/whiptail || recovery "GUI menu failed"
+
+			option=$(cat /tmp/whiptail)
+			case "$option" in
+			g)
+				if gate_reseal_with_integrity_report && (whiptail_warning --title 'Generate new TOTP/HOTP secret' \
+					--yesno "This will erase your old secret and replace it with a new one!\n\nDo you want to proceed?" 0 80); then
+					if generate_totp_hotp; then
+						update_totp || true
+						confirm_hotp_generation
+						if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null; then
+							# The gate's ignore-missing-boot path skipped signature
+							# validation, but /boot is present now.  A reseal re-signs
+							# /boot via update_checksums, so the signature must be
+							# verified first; detached_kexec_signature_valid returns 1
+							# on failure and the reseal is refused here.
+							if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+								# Secret was already replaced; refresh display so stale
+								# TOTP/HOTP values are not left on screen, then refuse reseal.
+								update_totp && update_hotp || true
+								return 1
+							fi
+							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
+						else
+							# /boot not mountable on a TPM board: let reseal_tpm_disk_decryption_key
+							# apply its own mount/policy (recovery with the flag unset, a documented
+							# return 1 under CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this
+							# status on this path, so no acceptance tail is needed.
+							# The unverified-reseal refusal moved inside
+							# reseal_tpm_disk_decryption_key: it verifies the /boot volume it
+							# mounts, so a gate-skipped reseal is refused there without
+							# running the signature check against an unmounted directory.
+							reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
+						fi
+					fi
+				fi
+				;;
+			i)
+				return 1
+				;;
+			x)
+				recovery "User requested recovery shell"
+				;;
+			esac
+		else
+			STATUS "HOTP validation failed - on a no-TPM board HOTP is the firmware integrity check"
+			local hotp_error_msg
+			hotp_error_msg="ERROR: $CONFIG_BRAND_NAME couldn't validate the HOTP code.\n\nIf you just reflashed your BIOS or completed OEM Factory Reset, generate a new HOTP secret.\n\nIf you did not just reset or reflash, this could indicate firmware tampering. HOTP is the firmware integrity check on this board.\n\nHow would you like to proceed?"
+			whiptail_error --title "ERROR: HOTP Validation Failed!" \
+				--menu "$hotp_error_msg" 0 80 3 \
+				'g' ' Generate new TOTP/HOTP secret' \
+				'i' ' Ignore error and continue to main menu' \
+				'x' ' Exit to recovery shell' \
+				2>/tmp/whiptail || recovery "GUI menu failed"
+
+			option=$(cat /tmp/whiptail)
+			case "$option" in
+			g)
+				if gate_reseal_with_integrity_report && (whiptail_warning --title 'Generate new TOTP/HOTP secret' \
+					--yesno "This will erase your old secret and replace it with a new one!\n\nDo you want to proceed?" 0 80); then
+					if generate_totp_hotp; then
+						confirm_hotp_generation
+					fi
+				fi
+				;;
+			i)
+				return 1
+				;;
+			x)
+				recovery "User requested recovery shell"
+				;;
+			esac
+		fi
+	elif [[ "$HOTP" = "Ambiguous delivery"* ]]; then
+		INTEGRITY_GATE_REQUIRED="y"
+		DEBUG "HOTP ambiguous delivery path: guiding user to reconnect and refresh without resubmitting same code"
+		if [ "$CONFIG_TPM" = "y" ]; then
+			STATUS "HOTP verification response was ambiguous - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
+			show_totp_until_esc
+		else
+			STATUS "HOTP verification response was ambiguous - reconnect your $DONGLE_BRAND and refresh HOTP from the main menu"
+		fi
+		whiptail_warning --title "HOTP Verification Ambiguous" \
+			--menu "The $DONGLE_BRAND response was lost during verification.\n\nThe dongle may have already accepted the code, so this code will not be retried.\n\nReconnect your $DONGLE_BRAND, then select Refresh TOTP/HOTP from the main menu to check the current status." 0 80 2 \
+			'i' ' Return to main menu (refresh HOTP there)' \
 			'x' ' Exit to recovery shell' \
 			2>/tmp/whiptail || recovery "GUI menu failed"
-
 		option=$(cat /tmp/whiptail)
 		case "$option" in
-		g)
-			if gate_reseal_with_integrity_report && (whiptail_warning --title 'Generate new TOTP/HOTP secret' \
-				--yesno "This will erase your old secret and replace it with a new one!\n\nDo you want to proceed?" 0 80); then
-				if generate_totp_hotp; then
-					update_totp || true
-					HOTP=$(HEADS_NONFATAL_UNSEAL=y unseal-hotp.sh)
-					[ -n "$HOTP" ] && hotp_verification check "$HOTP" >/dev/null 2>&1 && HOTP="Success"
-					BG_COLOR_MAIN_MENU="normal"
-					if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null || [ "$CONFIG_TPM" = "y" ]; then
-						# A TPM board with /boot not mountable still reseals:
-						# reseal_tpm_disk_decryption_key applies its own mount/policy
-						# (recovery with the flag unset, or a documented return 1 under
-						# CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this status
-						# on this path, so no acceptance tail is needed.
-						reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
-					fi
-					# no TPM and no /boot: nothing to reseal on this path.
-				fi
-			fi
-			;;
-		i)
-			return 1
-			;;
+		i) ;; # new check cycle via main menu Refresh; do not resubmit this code
 		x)
 			recovery "User requested recovery shell"
 			;;
 		esac
 	elif [[ "$HOTP" = "Error checking code"* ]]; then
 		INTEGRITY_GATE_REQUIRED="y"
-		STATUS "HOTP verification failed after 3 retries - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
-		show_totp_until_esc
-		whiptail_warning --title "HOTP Verification Failed" \
-			--menu "The $DONGLE_BRAND could not be verified after multiple attempts.\n\nThis may indicate a USB connection issue or dongle problem.\n\nPlease insert your $DONGLE_BRAND and try again, or verify TOTP to continue." 0 80 2 \
-			'r' ' Retry HOTP verification' \
-			'i' ' Ignore and continue to main menu' \
-			2>/tmp/whiptail || recovery "GUI menu failed"
-		option=$(cat /tmp/whiptail)
-		case "$option" in
-		r) update_hotp ;;
-		i) INTEGRITY_GATE_REQUIRED="n" ;;
-		esac
+		if [ "$CONFIG_TPM" = "y" ]; then
+			DEBUG "HOTP definite pre-delivery failure path: allowing same-code retry"
+			STATUS "HOTP verification failed after 3 retries - verify TOTP against your phone to confirm TPM integrity, then press Escape to continue"
+			show_totp_until_esc
+			whiptail_warning --title "HOTP Verification Failed" \
+				--menu "The $DONGLE_BRAND could not be verified after multiple attempts.\n\nThis may indicate a USB connection issue or dongle problem.\n\nPlease insert your $DONGLE_BRAND and try again, or verify TOTP to continue." 0 80 2 \
+				'r' ' Retry HOTP verification' \
+				'i' ' Ignore and continue to main menu' \
+				2>/tmp/whiptail || recovery "GUI menu failed"
+			option=$(cat /tmp/whiptail)
+			case "$option" in
+			r) check_hotp_code "$1" ;;
+			i) INTEGRITY_GATE_REQUIRED="n" ;;
+			esac
+		else
+			STATUS "HOTP verification failed after 3 retries (exit $hotp_exit) - on a no-TPM board HOTP is the firmware integrity check"
+			whiptail_warning --title "HOTP Verification Failed" \
+				--menu "The $DONGLE_BRAND could not be verified after multiple attempts.\n\nIf you just completed OEM Factory Reset, generate a new HOTP secret.\n\nIf you did not just reset or reflash, this could indicate firmware tampering. HOTP is the firmware integrity check on this board." 0 80 2 \
+				'g' ' Generate new TOTP/HOTP secret' \
+				'i' ' Ignore and continue to main menu' \
+				2>/tmp/whiptail || recovery "GUI menu failed"
+			option=$(cat /tmp/whiptail)
+			case "$option" in
+			g)
+				if gate_reseal_with_integrity_report && (whiptail_warning --title 'Generate new TOTP/HOTP secret' \
+					--yesno "This will erase your old secret and replace it with a new one!\n\nDo you want to proceed?" 0 80); then
+					if generate_totp_hotp; then
+						confirm_hotp_generation
+					fi
+				fi
+				;;
+			i) INTEGRITY_GATE_REQUIRED="n" ;;
+			esac
+		fi
 	else
 		INTEGRITY_GATE_REQUIRED="n"
 	fi
@@ -838,10 +1111,20 @@ show_boot_options_menu() {
 
 show_tpm_totp_hotp_options_menu() {
 	TRACE_FUNC
+	# The generate entry needs a TPM or a readable ROM (CONFIG_FLASH_OPTIONS)
+	# plus /bin/hotp_verification for the no-TPM secret derivation, and reset needs a TPM.
+	local gen_entry=()
+	local reset_entry=()
+	if [ "$CONFIG_TPM" = "y" ] || { [ -n "$CONFIG_FLASH_OPTIONS" ] && [ -x /bin/hotp_verification ]; }; then
+		gen_entry=('g' ' Generate new TOTP/HOTP secret')
+	fi
+	if [ "$CONFIG_TPM" = "y" ]; then
+		reset_entry=('r' ' Reset the TPM')
+	fi
 	whiptail_type $BG_COLOR_MAIN_MENU --title "TPM/TOTP/HOTP Options" \
 		--menu "Select An Option" 0 80 10 \
-		'g' ' Generate new TOTP/HOTP secret' \
-		'r' ' Reset the TPM' \
+		"${gen_entry[@]}" \
+		"${reset_entry[@]}" \
 		't' ' TOTP/HOTP does not match after refresh, troubleshoot' \
 		'm' ' <-- Return to main menu' \
 		2>/tmp/whiptail || recovery "GUI menu failed"
@@ -850,15 +1133,32 @@ show_tpm_totp_hotp_options_menu() {
 	case "$option" in
 	g)
 		if gate_reseal_with_integrity_report && generate_totp_hotp; then
-			if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null || [ "$CONFIG_TPM" = "y" ]; then
-				# A TPM board with /boot not mountable still reseals:
-				# reseal_tpm_disk_decryption_key applies its own mount/policy
-				# (recovery with the flag unset, or a documented return 1 under
-				# CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this status
-				# on this path, so no acceptance tail is needed.
-				reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
+			if [ "$CONFIG_TPM" = "y" ]; then
+				if grep -q /boot /proc/mounts || mount -o ro /boot 2>/dev/null; then
+					# The gate's ignore-missing-boot path skipped signature
+					# validation, but /boot is present now.  A reseal re-signs
+					# /boot via update_checksums, so the signature must be
+					# verified first; detached_kexec_signature_valid returns 1
+					# on failure and the reseal is refused here.
+					if [ "$GATE_SKIPPED_SIGNATURE_VALIDATION" = "y" ] && ! verify_boot_signature_for_reseal; then
+						# Secret was already replaced; refresh display so stale
+						# TOTP/HOTP values are not left on screen, then refuse reseal.
+						update_totp && update_hotp || true
+						return 1
+					fi
+					reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
+				else
+					# /boot not mountable on a TPM board: let reseal_tpm_disk_decryption_key
+					# apply its own mount/policy (recovery with the flag unset, a documented
+					# return 1 under CONFIG_IGNORE_MISSING_BOOT_DEV). No caller consumes this
+					# status on this path, so no acceptance tail is needed.
+					# The unverified-reseal refusal moved inside
+					# reseal_tpm_disk_decryption_key: it verifies the /boot volume it
+					# mounts, so a gate-skipped reseal is refused there without
+					# running the signature check against an unmounted directory.
+					reseal_tpm_disk_decryption_key || prompt_missing_gpg_key_action
+				fi
 			fi
-			# no TPM and no /boot: nothing to reseal on this path.
 			# If reseal did not reboot (no LUKS devices), refresh display so
 			# the user sees the new TOTP/HOTP state without a manual 'r'
 			update_totp && update_hotp || true
@@ -949,6 +1249,9 @@ reset_tpm() {
 				# secret and seals nothing of its own. GPG card needs USB to be
 				# enabled first.
 				STATUS "Preparing USB and GPG signing key access for /boot signing"
+				# A new TPM reset re-signs /boot, so a stale signature refusal from a
+				# prior reseal must not suppress the missing-key recovery menu here.
+				RESEAL_SIGNATURE_REFUSED="n"
 				enable_usb
 				if wait_for_gpg_card; then
 					STATUS_OK "USB initialized and GPG card is accessible for /boot signing"
