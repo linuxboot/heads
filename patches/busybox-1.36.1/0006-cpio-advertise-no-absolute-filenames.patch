@@ -1,0 +1,18 @@
+--- a/archival/cpio.c	2023-01-03 09:14:43.000000000 -0500
++++ b/archival/cpio.c	2027-01-02 09:55:54.695738595 -0500
+@@ -95,6 +95,7 @@
+ //usage:	IF_FEATURE_CPIO_RENUMBER_INODES(
+ //usage:     "\n	--renumber-inodes"
+ //usage:	)
++//usage:     "\n\t--no-absolute-filenames\t(no-op; member names are already sanitized)"
+ 
+ /* GNU cpio 2.9 --help (abridged):
+ 
+@@ -431,6 +432,7 @@
+ #if ENABLE_FEATURE_CPIO_RENUMBER_INODES
+ 		"renumber-inodes\0" No_argument    "\xfc"
+ #endif
++		"no-absolute-filenames\0" No_argument    "\xfb"
+ 		;
+ #endif
+ 

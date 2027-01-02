@@ -407,7 +407,7 @@ parse_option() {
 				initrd=$(printf '%s\n' "$option" | cut -d\| -f5 | sed 's/^module //')
 				initrd="${initrd%% *}"
 				# Kernel params are after the vmlinuz path in field4.
-				params=$(_squeeze_spaces "$(printf '%s\n' "$field4" | sed 's/^module //' | cut -d' ' -f2- | sed "s/'\\([^']*\\)'/\\1/g")")
+				params=$(_squeeze_spaces "$(printf '%s\n' "$field4" | sed 's/^module //' | cut -d' ' -f2-)")
 			else
 				# Non-Xen multiboot: field4 is the initramfs path.
 				initrd="${field4#module }"
@@ -664,6 +664,11 @@ normalize_boot_option_for_cmp() {
 				remaining=""
 				;;
 		esac
+		# Title-only legacy matching: older parsers stripped double quotes
+		# from the entry title. Keep boot-file path tokens exact.
+		if [ "$first" -eq 1 ]; then
+			field=$(printf '%s' "$field" | tr -d '"')
+		fi
 		case "$field" in
 			append\ *)
 				rest=${field#append }
@@ -679,6 +684,17 @@ normalize_boot_option_for_cmp() {
 					params=${rest#* }
 					params=$(_strip_cmdline_quote_delimiters "$params")
 					field="module $path $params"
+				fi
+				;;
+			kernel\ *)
+				rest=${field#kernel }
+				path=${rest%% *}
+				if [ "$path" = "$rest" ]; then
+					field="kernel $path"
+				else
+					params=${rest#* }
+					params=$(_strip_cmdline_quote_delimiters "$params")
+					field="kernel $path $params"
 				fi
 				;;
 		esac

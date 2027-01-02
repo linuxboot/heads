@@ -67,9 +67,18 @@ cpio_stream_has_dotdot() {
 		for (i=1; i<=length(h); i+=2) out=out sprintf("%c", hd(substr(h,i,2)))
 		return out
 	}
-	function hdfield(h) { return hd(od2a(h)) }
+	function hdfield(h,   s,i,c) {
+		s=od2a(h)
+		if (length(s)!=8) { err=1; return 0 }
+		s=tolower(s)
+		for (i=1; i<=8; i++) {
+			c=substr(s,i,1)
+			if (index("0123456789abcdef",c)==0) { err=1; return 0 }
+		}
+		return hd(s)
+	}
 	function al4(n) { if (n%4==0) return 0; return 4-(n%4) }
-	BEGIN { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0; bad=0 }
+	BEGIN { st="HDR"; need=110; got=0; hdr=""; namehex=""; namenul=0; bad=0; err=0 }
 	{
 		line=$0
 		gsub(/^[ \t]+/,"",line)
@@ -85,6 +94,10 @@ cpio_stream_has_dotdot() {
 					if (magic!="303730373031" && magic!="303730373032") { st="DRAIN"; continue }
 					namesize=hdfield(substr(hdr,189,16))
 					filesize=hdfield(substr(hdr,109,16))
+					mode=hdfield(substr(hdr,29,16))
+					# BusyBox cpio masks symlink target sizes to 13 bits.
+					if (int(mode/4096)%16==10) filesize=filesize%8192
+					if (err) { st="DRAIN"; continue }
 					if (namesize > 8191) { bad=1; st="DRAIN"; continue }
 					namehex=""; namenul=0; got=0; need=namesize; st="NAME"
 					if (need==0) { st="NPAD"; need=al4(110); got=0 }
@@ -124,7 +137,7 @@ cpio_stream_has_dotdot() {
 			}
 		}
 	}
-	END { exit (bad ? 0 : 1) }
+	END { exit (err ? 2 : (bad ? 0 : 1)) }
 	'
 	_ps=("${PIPESTATUS[@]}")
 	[ "$_pf" -eq 1 ] && set -o pipefail
@@ -152,6 +165,157 @@ consume_zeros() {
 	fi
 }
 
+_zstd_run() {
+	local _in="$1" _out="$2"
+	if command -v zstd-decompress >/dev/null 2>&1; then
+		zstd-decompress -d <"$_in" >"$_out" 2>/dev/null
+	else
+		zstd -d -q <"$_in" >"$_out" 2>/dev/null
+	fi
+}
+
+# Decompress the first complete zstd frame, ignoring any trailing data or
+# zero padding.  The frame boundary is derived from its headers (including
+# the optional checksum), so trailing bytes cannot make a valid frame fail
+# and payload bytes are never mistaken for padding.  Corrupt or truncated
+# frames are still rejected.
+_zstd_decompress_to() {
+	local _in="$1" _out="$2"
+	local _pf=0 _ps _len _tmp _rc
+	# Common case: no trailing data, so no frame parsing is necessary.
+	if _zstd_run "$_in" "$_out"; then
+		return 0
+	fi
+	set -o | grep -qE '^pipefail[[:space:]]+on' && _pf=1
+	set +o pipefail
+	_hexfile="$(mktemp /tmp/unpack_initramfs_hex_XXXXXX 2>/dev/null)" || _hexfile="/tmp/unpack_initramfs_hex_$$"
+	hexdump -v -e '16/1 "%02x " "\n"' "$_in" >"$_hexfile" 2>/dev/null
+	_hex_rc=$?
+	_len="$(awk '
+	function hv(h,   i,c,v,cl) {
+		v=0; h=tolower(h)
+		for (i=1; i<=length(h); i++) {
+			c=substr(h,i,1)
+			cl=index("0123456789abcdef",c)-1
+			if (cl<0) cl=0
+			v=v*16+cl
+		}
+		return v
+	}
+	BEGIN {
+		st="MAGIC"; magicgot=0; pos=0; bad=0; done=0
+		fcs_flag=0; single=0; checksum=0; dict_flag=0; chkgot=0
+		optneed=0; optgot=0
+		bhgot=0; bhval=0
+		data_remain=0
+	}
+	{
+		line=$0
+		gsub(/^[ \t]+/,"",line)
+		n=split(line,a,/ +/)
+		for (i=1; i<=n; i++) {
+			b=a[i]
+			if (b=="") continue
+			if (done || bad) { next }
+			if (st=="MAGIC") {
+				magic[magicgot]=b; magicgot++; pos++
+				if (magicgot==4) {
+					if (magic[0]!="28" || magic[1]!="b5" || magic[2]!="2f" || magic[3]!="fd") { bad=1 }
+					else st="FHD"
+				}
+			} else if (st=="FHD") {
+				fhd=hv(b); pos++
+				fcs_flag=int(fhd/64)%4
+				single=int(fhd/32)%2
+				checksum=int(fhd/4)%2
+				dict_flag=fhd%4
+				wlen = (single==0) ? 1 : 0
+				dlen = (dict_flag==0)?0:(dict_flag==1?1:(dict_flag==2?2:4))
+				if (single==1) {
+					if (fcs_flag==0) flen=1
+					else if (fcs_flag==1) flen=2
+					else if (fcs_flag==2) flen=4
+					else flen=8
+				} else {
+					if (fcs_flag==0) flen=0
+					else if (fcs_flag==1) flen=2
+					else if (fcs_flag==2) flen=4
+					else flen=8
+				}
+				optneed = wlen + dlen + flen
+				optgot = 0
+				if (optneed==0) { st="BLOCKHDR" }
+				else { st="OPTFIELDS" }
+			} else if (st=="OPTFIELDS") {
+				pos++; optgot++
+				if (optgot>=optneed) { st="BLOCKHDR" }
+			} else if (st=="BLOCKHDR") {
+				if (bhgot==0) { bhval=hv(b); bhgot=1; pos++ }
+				else if (bhgot==1) { bhval=bhval + hv(b)*256; bhgot=2; pos++ }
+				else { bhval=bhval + hv(b)*65536; bhgot=3; pos++
+					block_last = bhval % 2
+					block_type = int(bhval/2) % 4
+					block_size = int(bhval/8)
+					bhgot=0; bhval=0
+					if (block_type==3) { bad=1 }
+					else {
+						if (block_type==1) data_remain=1
+						else data_remain=block_size
+						if (data_remain==0) {
+							if (block_last==1) {
+								if (checksum==1) { st="CHECKSUM"; chkgot=0 }
+								else { done=1; st="TRAIL" }
+							} else {
+								st="BLOCKHDR"
+							}
+						} else {
+							st="BLOCKDATA"
+						}
+					}
+				}
+			} else if (st=="BLOCKDATA") {
+				pos++; data_remain--
+				if (data_remain<=0) {
+					if (block_last==1) {
+						if (checksum==1) { st="CHECKSUM"; chkgot=0 }
+						else { done=1; st="TRAIL" }
+					} else {
+						st="BLOCKHDR"
+					}
+				}
+			} else if (st=="CHECKSUM") {
+				pos++; chkgot++
+				if (chkgot>=4) { done=1; st="TRAIL" }
+			} else if (st=="TRAIL") {
+			}
+		}
+	}
+	END {
+		if (bad || !done) exit 1
+		print pos
+	}
+	' "$_hexfile" 2>/dev/null)"
+	_awk_rc=$?
+	rm -f "$_hexfile"
+	[ "$_pf" -eq 1 ] && set -o pipefail
+	if [ "$_hex_rc" -ne 0 ] || [ "$_awk_rc" -ne 0 ] || [ -z "$_len" ]; then
+		return 1
+	fi
+	case "$_len" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	if [ "$_len" -le 0 ]; then
+		return 1
+	fi
+	_tmp="$(mktemp /tmp/unpack_initramfs_zstd_in_XXXXXX 2>/dev/null)" || _tmp="/tmp/unpack_initramfs_zstd_in_$$"
+	head -c "$_len" "$_in" >"$_tmp" 2>/dev/null
+	_zstd_run "$_tmp" "$_out"
+	_rc=$?
+	rm -f "$_tmp"
+	return $_rc
+}
+
+
 unpack_cpio() {
 	(
 		cd "$dest_dir"
@@ -175,6 +339,8 @@ unpack_first_segment() {
 	shift 3
 
 	mkdir -p "$dest_dir"
+
+	_zstd_tmp=""
 
 	# peek the beginning of the file to determine what type of content is next
 	magic="$(dd if="$unpack_archive" bs=6 count=1 status=none 2>/dev/null | tohex_plain)"
@@ -240,29 +406,43 @@ unpack_first_segment() {
 			fi
 			;;
 		28b5*)
-			set +o pipefail
-			if ( zstd-decompress -d <"$unpack_archive" 2>/dev/null || zstd -d <"$unpack_archive" 2>/dev/null ) | cpio_stream_has_dotdot; then
-				_ps=("${PIPESTATUS[@]}")
-			else
-				_ps=("${PIPESTATUS[@]}")
-			fi
-			set -o pipefail
-			if [ "${_ps[0]:-1}" -ne 0 ]; then
-				WARN "Failed to decompress initramfs archive for traversal scan (zstd rc=${_ps[0]:-1})"
+			_zstd_tmp="$(mktemp /tmp/unpack_initramfs_zstd_XXXXXX 2>/dev/null)" || _zstd_tmp="/tmp/unpack_initramfs_zstd_$$"
+			if ! _zstd_decompress_to "$unpack_archive" "$_zstd_tmp"; then
+				WARN "Failed to decompress initramfs archive for traversal scan (zstd)"
 				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
+				rm -f "$_zstd_tmp"
 				return 1
 			fi
-			_scan_rc="${_ps[1]:-2}"
+			_scan_rc=0
+			cpio_stream_has_dotdot <"$_zstd_tmp" || _scan_rc=$?
 			if [ "$_scan_rc" -eq 0 ]; then
 				DIE "Refusing initramfs archive with '..' path traversal"
 			elif [ "$_scan_rc" -ne 1 ]; then
 				WARN "Failed to scan decompressed initramfs archive for '..' path traversal (scanner rc=$_scan_rc)"
 				DEBUG "Refusing extraction: cannot verify compressed initramfs is free of '..' traversal"
+				rm -f "$_zstd_tmp"
 				return 1
 			fi
 			;;
 		esac
 	fi
+
+	# For zstd, decompress once into a temporary file before extraction so
+	# the traversal scan (above) and extraction share one decoded output.
+	# Accept legal trailing zero padding while rejecting corrupt input.
+	case "$magic" in
+	28b5*)
+		if [ -z "$_zstd_tmp" ] || [ ! -f "$_zstd_tmp" ]; then
+			_zstd_tmp="$(mktemp /tmp/unpack_initramfs_zstd_XXXXXX 2>/dev/null)" || _zstd_tmp="/tmp/unpack_initramfs_zstd_$$"
+			if ! _zstd_decompress_to "$unpack_archive" "$_zstd_tmp"; then
+				WARN "Failed to decompress initramfs archive for extraction (zstd)"
+				DEBUG "Refusing extraction: cannot decompress zstd initramfs archive"
+				rm -f "$_zstd_tmp"
+				return 1
+			fi
+		fi
+		;;
+	esac
 
 	# read this segment of the archive, then write the rest to the next file
 	(
@@ -304,7 +484,9 @@ unpack_first_segment() {
 			;;
 		28b5*) # zstd
 			DEBUG "archive segment $magic: zstd"
-			(zstd-decompress -d 2>/dev/null || zstd -d 2>/dev/null || true) | unpack_cpio "$@"
+			unpack_cpio "$@" <"$_zstd_tmp"
+			rm -f "$_zstd_tmp"
+			_zstd_tmp=""
 			;;
 		*) # unknown
 			DIE "Can't decompress initramfs archive, unknown type: $magic"
@@ -345,7 +527,7 @@ next_archive="$INITRAMFS_ARCHIVE"
 # The cleanup trap removes these when the script exits.
 rest_archive="$(mktemp /tmp/unpack_initramfs_rest_XXXXXX 2>/dev/null)" || rest_archive="/tmp/unpack_initramfs_rest_$$"
 next_segment="$(mktemp /tmp/unpack_initramfs_next_XXXXXX 2>/dev/null)" || next_segment="/tmp/unpack_initramfs_next_$$"
-trap 'rm -f "$rest_archive" "$next_segment"' EXIT
+trap 'rm -f "$rest_archive" "$next_segment" "${_zstd_tmp:-}"' EXIT
 
 # Break when there is no remaining data
 while [ -s "$next_archive" ]; do
