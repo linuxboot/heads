@@ -185,35 +185,43 @@ _zstd_run() {
 
 # Decompress a possibly zero-padded zstd frame.  zstd rejects trailing zero
 # padding, but a frame may legitimately end in a zero checksum byte, so strip
-# only the minimum number of trailing zero bytes needed to make a valid frame.
+# all trailing zero padding in one operation, then re-append up to four zero
+# bytes one at a time to recover a checksum that itself ends in zero.  Corrupt
+# or truncated frames are still rejected.
 _zstd_decompress_to() {
 	local _in="$1" _out="$2"
-	local _rc _tmp _size
+	local _rc _stripped _tmp _i
 	# Fast path: no padding.
 	_zstd_run "$_in" "$_out"
 	_rc=$?
 	if [ "$_rc" -eq 0 ]; then
 		return 0
 	fi
-	_tmp="$(mktemp /tmp/unpack_initramfs_zstd_in_XXXXXX 2>/dev/null)" || _tmp="/tmp/unpack_initramfs_zstd_in_$$"
-	cp "$_in" "$_tmp"
-	while :; do
-		_size=$(stat -c %s "$_tmp" 2>/dev/null || echo 0)
-		[ "$_size" -le 0 ] && break
-		# Only strip a trailing zero byte (true padding candidate).
-		if [ "$(tail -c 1 "$_tmp" 2>/dev/null | tr -d '\0' | wc -c)" -ne 0 ]; then
-			break
-		fi
-		head -c $((_size - 1)) "$_tmp" > "${_tmp}.tmp" 2>/dev/null || break
-		mv "${_tmp}.tmp" "$_tmp"
+	_stripped="$(mktemp /tmp/unpack_initramfs_zstd_in_XXXXXX 2>/dev/null)" || _stripped="/tmp/unpack_initramfs_zstd_in_stripped_$$"
+	_strip_trailing_zero_bytes "$_in" "$_stripped"
+	# Try the fully stripped frame first.
+	_zstd_run "$_stripped" "$_out"
+	_rc=$?
+	if [ "$_rc" -eq 0 ]; then
+		rm -f "$_stripped"
+		return 0
+	fi
+	# A frame whose checksum ends in zero may have had a real checksum byte
+	# stripped; re-append at most four zero bytes, one at a time.
+	_tmp="$(mktemp /tmp/unpack_initramfs_zstd_in_XXXXXX 2>/dev/null)" || _tmp="/tmp/unpack_initramfs_zstd_in_retry_$$"
+	cp "$_stripped" "$_tmp"
+	_i=0
+	while [ "$_i" -lt 4 ]; do
+		printf '\0' >> "$_tmp" 2>/dev/null || break
+		_i=$((_i + 1))
 		_zstd_run "$_tmp" "$_out"
 		_rc=$?
 		if [ "$_rc" -eq 0 ]; then
-			rm -f "$_tmp" "${_tmp}.tmp"
+			rm -f "$_stripped" "$_tmp"
 			return 0
 		fi
 	done
-	rm -f "$_tmp" "${_tmp}.tmp"
+	rm -f "$_stripped" "$_tmp"
 	return 1
 }
 
