@@ -182,6 +182,10 @@ _zstd_run() {
 _zstd_decompress_to() {
 	local _in="$1" _out="$2"
 	local _pf=0 _ps _len _tmp _rc
+	# Common case: no trailing data, so no frame parsing is necessary.
+	if _zstd_run "$_in" "$_out"; then
+		return 0
+	fi
 	set -o | grep -qE '^pipefail[[:space:]]+on' && _pf=1
 	set +o pipefail
 	_hexfile="$(mktemp /tmp/unpack_initramfs_hex_XXXXXX 2>/dev/null)" || _hexfile="/tmp/unpack_initramfs_hex_$$"
